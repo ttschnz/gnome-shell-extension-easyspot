@@ -1,4 +1,4 @@
-# A GNOME 50 session with the extension enabled through a dconf profile (like
+# A GNOME session with the extension enabled through a dconf profile (like
 # a NixOS configuration would), and a fake BlueZ on the system bus standing in
 # for the phone. Drives the Quick Settings toggle and takes screenshots.
 { self }:

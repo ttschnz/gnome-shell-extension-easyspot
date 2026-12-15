@@ -17,13 +17,13 @@ These screenshots come from the VM test, so the phone in them is simulated.
 - Follows changes made on the phone while connected.
 - `easyspot on|off|toggle|status|scan` on the command line, using the same code.
 
-Supports GNOME Shell 50 and BlueZ 5.
+Supports GNOME Shell 50 and 51, and BlueZ 5.
 
 ## Requirements
 
 - On the phone: EasySpot running, with its Shizuku (or a Shizuku-compatible
   app such as Shizako) set up.
-- On the computer: Bluetooth (BlueZ) and GNOME Shell 50.
+- On the computer: Bluetooth (BlueZ) and GNOME Shell 50 or 51.
 
 On first use the phone asks to pair with the computer. Accept the request.
 Android sometimes shows it as a notification rather than a dialog. The
@@ -114,11 +114,12 @@ BlueZ that behaves like BlueZ 5.86 for one phone running EasySpot:
 - **Client tests** (`tests/client.test.js`): the BlueZ client and the CLI on a
   private D-Bus session. Run them quickly with:
   `nix develop -c dbus-run-session -- gjs -m tests/client.test.js`.
-- **VM test** (`tests/gnome.nix`): a GNOME 50 session in a NixOS VM, with the
+- **VM test** (`tests/gnome.nix`): a GNOME session in a NixOS VM, with the
   fake BlueZ on the system bus. It enables the extension through a dconf
   profile, then clicks the toggle, checks pairing and the stored phone, follows
   a change made on the phone and uses the CLI. Screenshots end up in
-  `result/`.
+  `result/`. It runs GNOME 50 from the flake's nixpkgs (26.05); for GNOME 51:
+  `nix build .#checks.x86_64-linux.gnome --override-input nixpkgs github:NixOS/nixpkgs/nixos-26.11`.
 
 ## License
 
