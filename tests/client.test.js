@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Integration tests of the BlueZ client and the CLI against tests/mock-bluez.js
+// on the session bus. Run inside a private bus:
+//
+//   dbus-run-session -- gjs -m tests/client.test.js
+
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import System from 'system';
+
+import {HotspotController, State} from '../src/lib/easyspot.js';
+
+const HERE = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
+const MOCK = GLib.build_filenamev([HERE, 'mock-bluez.js']);
+const CLI = GLib.build_filenamev([HERE, '..', 'cli', 'easyspot.js']);
+const IDENTITY_ADDRESS = 'AA:BB:CC:DD:EE:01';
+
+Gio._promisify(Gio.DBusConnection.prototype, 'call');
+Gio._promisify(Gio.Subprocess.prototype, 'wait_async');
+Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
+
+const bus = Gio.DBus.session;
+
+function assert(condition, message) {
+    if (!condition)
+        throw new Error(`assertion failed: ${message}`);
+}
+
+function assertEqual(actual, expected, what) {
+    const a = JSON.stringify(actual);
+    const e = JSON.stringify(expected);
+    if (a !== e)
+        throw new Error(`${what}: expected ${e}, got ${a}`);
+}
+
+async function assertRejects(promise, message) {
+    try {
+        await promise;
+    } catch (e) {
+        assertEqual(e.message, message, 'error message');
+        return;
+    }
+    throw new Error(`expected failure "${message}"`);
+}
+
+function sleep(ms) {
+    return new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+        resolve();
+        return GLib.SOURCE_REMOVE;
+    }));
+}
+
+async function waitUntil(predicate, what, timeoutMs = 3000) {
+    const deadline = GLib.get_monotonic_time() + timeoutMs * 1000;
+    while (!predicate()) {
+        if (GLib.get_monotonic_time() > deadline)
+            throw new Error(`timed out waiting for ${what}`);
+        await sleep(20);
+    }
+}
+
+function waitForName(present) {
+    return new Promise(resolve => {
+        const id = Gio.bus_watch_name_on_connection(bus, 'org.bluez',
+            Gio.BusNameWatcherFlags.NONE,
+            () => present && done(),
+            () => !present && done());
+        function done() {
+            GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                Gio.bus_unwatch_name(id);
+                resolve();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+    });
+}
+
+async function mockCall(method, params = null, replyType = null) {
+    const reply = await bus.call('org.bluez', '/org/easyspot/Mock', 'org.easyspot.Mock1',
+        method, params, replyType ? new GLib.VariantType(replyType) : null,
+        Gio.DBusCallFlags.NONE, -1, null);
+    return reply.deepUnpack();
+}
+
+const mockCalls = async () => (await mockCall('Calls', null, '(as)'))[0];
+const mockStatus = async () => JSON.parse((await mockCall('Status', null, '(s)'))[0]);
+
+async function withMock(env, test) {
+    const launcher = new Gio.SubprocessLauncher({flags: Gio.SubprocessFlags.STDOUT_SILENCE});
+    launcher.setenv('EASYSPOT_MOCK_BUS', 'session', true);
+    for (const [name, value] of Object.entries(env))
+        launcher.setenv(`EASYSPOT_MOCK_${name}`, value, true);
+    const appeared = waitForName(true);
+    const mock = launcher.spawnv(['gjs', '-m', MOCK]);
+    await appeared;
+    const controllers = [];
+    const controller = (props = {}) => {
+        const c = new HotspotController({connection: bus, linger: 30, ...props});
+        c._discoveryTimeout = 1500;
+        controllers.push(c);
+        return c;
+    };
+    try {
+        await test(controller);
+    } finally {
+        controllers.forEach(c => c.destroy());
+        const vanished = waitForName(false);
+        mock.force_exit();
+        await mock.wait_async(null);
+        await vanished;
+    }
+}
+
+async function cli(...args) {
+    const launcher = new Gio.SubprocessLauncher({
+        flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+    });
+    launcher.setenv('EASYSPOT_BUS', 'session', true);
+    const proc = launcher.spawnv(['gjs', '-m', CLI, ...args]);
+    const [stdout, stderr] = await proc.communicate_utf8_async(null, null);
+    return {status: proc.get_exit_status(), stdout: stdout.trim(), stderr: stderr.trim()};
+}
+
+const tests = {
+    async 'finds the phone, pairs and turns the hotspot on'() {
+        await withMock({REQUIRE_PAIRING: '1'}, async controller => {
+            const c = controller();
+            await c.start();
+            assert(c.available, 'adapter available');
+            assertEqual(c.state, State.UNKNOWN, 'initial state');
+
+            const statuses = [];
+            c.connect('notify::status', () => statuses.push(c.status));
+            await c.setHotspot(true);
+
+            assertEqual(c.state, State.ON, 'state');
+            assertEqual(c.phone, 'Pixel 6a', 'phone name');
+            assertEqual(c.status, '', 'status');
+            assert(!c.busy, 'not busy');
+            // The paired phone's identity address is remembered, not the random one.
+            assertEqual(c.address, IDENTITY_ADDRESS, 'remembered address');
+            assert(statuses.includes('Accept the pairing request on your phone'),
+                `pairing prompt shown (${statuses})`);
+            assertEqual(await mockCalls(), [
+                'SetDiscoveryFilter:Transport,UUIDs',
+                'StartDiscovery',
+                'PhoneFound',
+                'StopDiscovery',
+                'SetDiscoveryFilter:',
+                'Device1.Connect',
+                'WriteValue:1',
+                'Device1.Pair',
+                'Trusted:true',
+                'WriteValue:1',
+                'StartNotify',
+            ], 'BlueZ calls');
+            const phone = await mockStatus();
+            assert(phone.hotspot && phone.paired && phone.trusted, 'phone side state');
+        });
+    },
+
+    async 'follows changes made on the phone'() {
+        await withMock({PAIRED: '1', HOTSPOT: '1'}, async controller => {
+            const c = controller({address: IDENTITY_ADDRESS});
+            await c.start();
+            await c.refresh();
+            assertEqual(c.state, State.ON, 'state after refresh');
+            await mockCall('SetHotspot', new GLib.Variant('(b)', [false]));
+            await waitUntil(() => c.state === State.OFF, 'notification');
+        });
+    },
+
+    async 'connects to a paired phone directly over the LE bearer'() {
+        await withMock({PAIRED: '1', LE_BEARER: '1'}, async controller => {
+            const c = controller({address: IDENTITY_ADDRESS});
+            await c.start();
+            await c.refresh();
+            assertEqual(c.state, State.OFF, 'state');
+            await c.release();
+            const calls = await mockCalls();
+            assertEqual(calls, ['LE1.Connect', 'ReadValue', 'StartNotify', 'StopNotify',
+                'LE1.Disconnect'], 'BlueZ calls');
+        });
+    },
+
+    async 'disconnects after the linger time'() {
+        await withMock({PAIRED: '1'}, async controller => {
+            const c = controller({linger: 1});
+            await c.start();
+            await c.setHotspot(true);
+            assert((await mockStatus()).connected, 'connected after the write');
+            const deadline = GLib.get_monotonic_time() + 3000 * 1000;
+            while ((await mockStatus()).connected && GLib.get_monotonic_time() < deadline)
+                await sleep(100);
+            const phone = await mockStatus();
+            assert(!phone.connected, 'disconnected after linger');
+            assert(phone.hotspot, 'hotspot stays on');
+            assertEqual(c.state, State.ON, 'last known state kept');
+            assert((await mockCalls()).includes('Device1.Disconnect'), 'Device1.Disconnect');
+        });
+    },
+
+    async 'works without pairing when the app does not require it'() {
+        await withMock({REQUIRE_PAIRING: '0'}, async controller => {
+            const c = controller();
+            await c.start();
+            await c.setHotspot(true);
+            assertEqual(c.state, State.ON, 'state');
+            assert(!(await mockCalls()).includes('Device1.Pair'), 'no pairing');
+            // An unpaired phone rotates its address: nothing to remember.
+            assertEqual(c.address, '', 'no remembered address');
+        });
+    },
+
+    async 'reports a phone that is out of reach'() {
+        await withMock({PAIRED: '1', REACHABLE: '0'}, async controller => {
+            const c = controller({address: IDENTITY_ADDRESS});
+            await c.start();
+            await assertRejects(c.refresh(), 'Phone not reachable');
+            assertEqual(c.status, 'Phone not reachable', 'status');
+            assertEqual(c.state, State.UNKNOWN, 'state');
+            assert(!c.busy, 'not busy');
+        });
+    },
+
+    async 'reports when no phone runs EasySpot'() {
+        await withMock({REACHABLE: '0'}, async controller => {
+            const c = controller();
+            await c.start();
+            await assertRejects(c.setHotspot(true), 'No phone with EasySpot found');
+        });
+    },
+
+    async 'reports a failed pairing'() {
+        await withMock({PAIR_FAILS: '1'}, async controller => {
+            const c = controller();
+            await c.start();
+            await assertRejects(c.setHotspot(true), 'Pairing failed');
+            assert(!(await mockStatus()).hotspot, 'hotspot unchanged');
+        });
+    },
+
+    async 'follows the adapter power state'() {
+        await withMock({POWERED: '0'}, async controller => {
+            const c = controller();
+            await c.start();
+            assert(c.present && !c.available, 'adapter present but off');
+            await assertRejects(c.setHotspot(true), 'Bluetooth is off');
+            await mockCall('SetOption', new GLib.Variant('(sb)', ['powered', true]));
+            await waitUntil(() => c.available, 'adapter powered');
+        });
+    },
+
+    async 'handles BlueZ not running'() {
+        const c = new HotspotController({connection: bus});
+        try {
+            await c.start();
+            assert(!c.present && !c.available, 'nothing available');
+            await assertRejects(c.setHotspot(true), 'Bluetooth unavailable');
+        } finally {
+            c.destroy();
+        }
+    },
+
+    async 'command line: on, status, off'() {
+        await withMock({REQUIRE_PAIRING: '1'}, async () => {
+            let result = await cli('on');
+            assertEqual(result.status, 0, `exit status (${result.stderr})`);
+            assertEqual(result.stdout, 'Hotspot of Pixel 6a is on', 'output');
+            assert(result.stderr.includes('Accept the pairing request on your phone'),
+                'pairing prompt on stderr');
+
+            result = await cli('status');
+            assertEqual([result.status, result.stdout], [0, 'on'], 'status output');
+
+            result = await cli('--quiet', 'off');
+            assertEqual([result.status, result.stderr], [0, ''], 'quiet off');
+            assert(!(await mockStatus()).hotspot, 'hotspot off');
+            assert(!(await mockStatus()).connected, 'link released on exit');
+        });
+    },
+
+    async 'command line: errors and usage'() {
+        let result = await cli('status');
+        assertEqual([result.status, result.stderr], [1, 'easyspot: Bluetooth unavailable'],
+            'without BlueZ');
+        result = await cli('bogus');
+        assertEqual(result.status, 2, 'usage exit status');
+        assert(result.stderr.startsWith('Usage: easyspot'), 'usage text');
+    },
+};
+
+const only = GLib.getenv('EASYSPOT_TEST');
+let failures = 0;
+let index = 0;
+for (const [name, test] of Object.entries(tests)) {
+    if (only && !name.includes(only))
+        continue;
+    index++;
+    try {
+        // eslint-disable-next-line no-await-in-loop
+        await test();
+        print(`ok ${index} - ${name}`);
+    } catch (e) {
+        failures++;
+        print(`not ok ${index} - ${name}\n  ${e.message}`);
+        if (GLib.getenv('EASYSPOT_TEST_VERBOSE'))
+            printerr(e.stack);
+    }
+}
+print(`1..${index}`);
+System.exit(failures ? 1 : 0);
