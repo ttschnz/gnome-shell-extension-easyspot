@@ -7,11 +7,26 @@
 // encrypted link, and pairing replaces the phone's random address by its
 // identity address.
 //
+// With EASYSPOT_MOCK_CLASSIC=1 the phone is also paired and connected over
+// classic Bluetooth (BR/EDR), as for phone audio, and BlueZ has no LE keys for
+// it: a second device object with the identity address lists the EasySpot
+// service (Android publishes it in SDP) but never gets GATT objects, and the
+// LE advertisements come from the random address. Pairing over LE merges the
+// two like BlueZ's device_merge_duplicate(): the LE device takes the identity
+// address and the classic link, the classic-only object goes away.
+//
+// With EASYSPOT_MOCK_IMPLICIT_PAIRING=1, a read or write that needs pairing
+// does not fail with "Not paired": BlueZ pairs on its own and the call waits,
+// as with BlueZ 5.87 and Android, until the user accepts on the phone (after
+// a second) or, with EASYSPOT_MOCK_PAIRING_IGNORED=1, never.
+//
 //   gjs -m tests/mock-bluez.js
 //
 // Environment (1/0): EASYSPOT_MOCK_BUS=session|system, EASYSPOT_MOCK_PAIRED,
-// EASYSPOT_MOCK_REQUIRE_PAIRING, EASYSPOT_MOCK_LE_BEARER, EASYSPOT_MOCK_REACHABLE,
-// EASYSPOT_MOCK_PAIR_FAILS, EASYSPOT_MOCK_POWERED, EASYSPOT_MOCK_HOTSPOT.
+// EASYSPOT_MOCK_REQUIRE_PAIRING, EASYSPOT_MOCK_LE_BEARER (bearer interfaces,
+// BlueZ Experimental), EASYSPOT_MOCK_REACHABLE, EASYSPOT_MOCK_PAIR_FAILS,
+// EASYSPOT_MOCK_POWERED, EASYSPOT_MOCK_HOTSPOT, EASYSPOT_MOCK_CLASSIC,
+// EASYSPOT_MOCK_IMPLICIT_PAIRING, EASYSPOT_MOCK_PAIRING_IGNORED.
 //
 // Test control on /org/easyspot/Mock (org.easyspot.Mock1): SetHotspot(b) changes
 // the state on the "phone" side, SetOption(s, b) changes an option, Calls()
@@ -26,6 +41,9 @@ const ADAPTER_PATH = '/org/bluez/hci0';
 const RANDOM_ADDRESS = '5A:11:22:33:44:55';
 const IDENTITY_ADDRESS = 'AA:BB:CC:DD:EE:01';
 const PHONE_NAME = 'Pixel 6a';
+// What a phone lists over SDP: EasySpot, A2DP source, HFP audio gateway
+const CLASSIC_UUIDS = [SERVICE_UUID, '0000110a-0000-1000-8000-00805f9b34fb',
+    '0000111f-0000-1000-8000-00805f9b34fb'];
 
 const flag = (name, fallback) => {
     const value = GLib.getenv(`EASYSPOT_MOCK_${name}`);
@@ -39,6 +57,9 @@ const options = {
     reachable: flag('REACHABLE', true),
     pairFails: flag('PAIR_FAILS', false),
     powered: flag('POWERED', true),
+    classic: flag('CLASSIC', false),
+    implicitPairing: flag('IMPLICIT_PAIRING', false),
+    pairingIgnored: flag('PAIRING_IGNORED', false),
 };
 
 const phone = {
@@ -51,11 +72,21 @@ const phone = {
     resolved: false,
     named: options.paired,
     hotspot: flag('HOTSPOT', false),
+    // Took over the classic link when LE pairing merged the two devices
+    merged: false,
+    object: null,
     // D-Bus clients subscribed to notifications (BlueZ tracks them per client)
     subscribers: new Set(),
     get notifying() {
         return this.subscribers.size > 0;
     },
+};
+
+// The phone's classic-only device object (EASYSPOT_MOCK_CLASSIC)
+const classic = {
+    exported: false,
+    path: `${ADAPTER_PATH}/dev_${IDENTITY_ADDRESS.replaceAll(':', '_')}`,
+    connected: true,
 };
 
 const calls = [];
@@ -91,7 +122,7 @@ const ADAPTER_XML = iface('org.bluez.Adapter1', `
     ${prop('Discoverable', 'b', 'readwrite')}${prop('Pairable', 'b', 'readwrite')}
     ${prop('Discovering', 'b')}${prop('UUIDs', 'as')}`);
 
-const DEVICE_XML = iface('org.bluez.Device1', `
+const deviceXml = withRssi => iface('org.bluez.Device1', `
     <method name="Connect"/>
     <method name="Disconnect"/>
     <method name="Pair"/>
@@ -100,10 +131,20 @@ const DEVICE_XML = iface('org.bluez.Device1', `
     ${prop('Alias', 's', 'readwrite')}${prop('Icon', 's')}${prop('Paired', 'b')}
     ${prop('Bonded', 'b')}${prop('Trusted', 'b', 'readwrite')}
     ${prop('Blocked', 'b', 'readwrite')}${prop('Connected', 'b')}
-    ${prop('ServicesResolved', 'b')}${prop('UUIDs', 'as')}${prop('RSSI', 'n')}
+    ${prop('ServicesResolved', 'b')}${prop('UUIDs', 'as')}
+    ${withRssi ? prop('RSSI', 'n') : ''}
     ${prop('Adapter', 'o')}${prop('LegacyPairing', 'b')}`);
+const DEVICE_XML = deviceXml(true);
+// Not discovering: BlueZ has no RSSI for it
+const CLASSIC_DEVICE_XML = deviceXml(false);
 
 const LE_BEARER_XML = iface('org.bluez.Bearer.LE1', `
+    <method name="Connect"/>
+    <method name="Disconnect"/>
+    ${prop('Adapter', 'o')}${prop('Paired', 'b')}${prop('Bonded', 'b')}
+    ${prop('Connected', 'b')}`);
+
+const BREDR_BEARER_XML = iface('org.bluez.Bearer.BREDR1', `
     <method name="Connect"/>
     <method name="Disconnect"/>
     ${prop('Adapter', 'o')}${prop('Paired', 'b')}${prop('Bonded', 'b')}
@@ -144,6 +185,7 @@ function exportObject(path, interfaces) {
         object.add_interface(impl.skeleton);
     }
     manager.export(object);
+    return object;
 }
 
 const servicePath = () => `${phone.path}/service0010`;
@@ -243,8 +285,9 @@ const device = {
         phone.trusted = value;
         changed(device, 'Trusted', 'b', value);
     },
+    // Any link, like BlueZ: the LE one or, once merged, the classic one
     get Connected() {
-        return phone.connected;
+        return phone.connected || (phone.merged && classic.connected);
     },
     get ServicesResolved() {
         return phone.resolved;
@@ -253,6 +296,8 @@ const device = {
         const uuids = [SERVICE_UUID];
         if (phone.resolved || phone.paired)
             uuids.push('00001800-0000-1000-8000-00805f9b34fb', '00001801-0000-1000-8000-00805f9b34fb');
+        if (phone.merged)
+            uuids.push(...CLASSIC_UUIDS.slice(1));
         return uuids;
     },
     RSSI: -58,
@@ -278,16 +323,7 @@ const device = {
                     'Authentication Failed');
                 return;
             }
-            phone.paired = true;
-            phone.named = true;
-            // Pairing reveals the identity address behind the random one.
-            phone.address = IDENTITY_ADDRESS;
-            changed(device, 'Address', 's', phone.address);
-            changed(device, 'AddressType', 's', 'public');
-            changed(device, 'Paired', 'b', true);
-            changed(device, 'Bonded', 'b', true);
-            changed(device, 'Alias', 's', PHONE_NAME);
-            changed(leBearer, 'Paired', 'b', true);
+            completePairing();
             invocation.return_value(null);
         });
     },
@@ -318,6 +354,122 @@ const leBearer = {
     },
 };
 
+function completePairing() {
+    phone.paired = true;
+    phone.named = true;
+    // Pairing reveals the identity address behind the random one.
+    phone.address = IDENTITY_ADDRESS;
+    changed(device, 'Address', 's', phone.address);
+    changed(device, 'AddressType', 's', 'public');
+    changed(device, 'Paired', 'b', true);
+    changed(device, 'Bonded', 'b', true);
+    changed(device, 'Alias', 's', PHONE_NAME);
+    changed(leBearer, 'Paired', 'b', true);
+    if (classic.exported)
+        mergeClassic();
+}
+
+const classicDevice = {
+    Address: IDENTITY_ADDRESS,
+    AddressType: 'public',
+    Name: PHONE_NAME,
+    Alias: PHONE_NAME,
+    Icon: 'phone',
+    Paired: true,
+    Bonded: true,
+    Trusted: true,
+    Blocked: false,
+    LegacyPairing: false,
+    UUIDs: CLASSIC_UUIDS,
+    Adapter: ADAPTER_PATH,
+    get Connected() {
+        return classic.connected;
+    },
+    // SDP is done: the classic services are known, there is no GATT here.
+    get ServicesResolved() {
+        return classic.connected;
+    },
+    ConnectAsync(params, invocation) {
+        log('Classic.Connect');
+        connectClassic(invocation);
+    },
+    DisconnectAsync(params, invocation) {
+        log('Classic.Disconnect');
+        setClassicConnected(false);
+        invocation.return_value(null);
+    },
+    PairAsync(params, invocation) {
+        log('Classic.Pair');
+        invocation.return_dbus_error('org.bluez.Error.AlreadyExists', 'Already Exists');
+    },
+    CancelPairingAsync(params, invocation) {
+        invocation.return_value(null);
+    },
+};
+
+const bredrBearer = {
+    Adapter: ADAPTER_PATH,
+    Paired: true,
+    Bonded: true,
+    get Connected() {
+        return classic.connected;
+    },
+    ConnectAsync(params, invocation) {
+        log('BREDR1.Connect');
+        connectClassic(invocation);
+    },
+    DisconnectAsync(params, invocation) {
+        log('BREDR1.Disconnect');
+        setClassicConnected(false);
+        invocation.return_value(null);
+    },
+};
+
+function connectClassic(invocation) {
+    if (classic.connected) {
+        invocation.return_dbus_error('org.bluez.Error.AlreadyConnected', 'Already Connected');
+        return;
+    }
+    later(100, () => {
+        setClassicConnected(true);
+        invocation.return_value(null);
+    });
+}
+
+function setClassicConnected(value) {
+    classic.connected = value;
+    if (classic.exported) {
+        changed(classicDevice, 'Connected', 'b', value);
+        changed(classicDevice, 'ServicesResolved', 'b', value);
+    } else if (phone.merged) {
+        changed(device, 'Connected', 'b', device.Connected);
+    }
+    changed(bredrBearer, 'Connected', 'b', value);
+}
+
+function exportClassic() {
+    const interfaces = [[CLASSIC_DEVICE_XML, classicDevice]];
+    if (options.leBearer)
+        interfaces.push([BREDR_BEARER_XML, bredrBearer]);
+    exportObject(classic.path, interfaces);
+    classic.exported = true;
+}
+
+// BlueZ's device_merge_duplicate(): the device that now has the identity
+// address takes over the classic one, which is removed.
+function mergeClassic() {
+    log('MergeClassic');
+    manager.unexport(classic.path);
+    classic.exported = false;
+    phone.merged = true;
+    if (options.leBearer) {
+        bredrBearer.skeleton = Gio.DBusExportedObject.wrapJSObject(BREDR_BEARER_XML, bredrBearer);
+        phone.object.add_interface(bredrBearer.skeleton);
+    }
+    changed(device, 'UUIDs', 'as', device.UUIDs);
+    changed(device, 'Connected', 'b', device.Connected);
+}
+
 const service = {
     UUID: SERVICE_UUID,
     Primary: true,
@@ -326,16 +478,27 @@ const service = {
     },
 };
 
-function checkAccess(invocation) {
+// Runs then() once the phone allows the operation, or answers with an error.
+function withAccess(invocation, then) {
     if (!phone.connected) {
         invocation.return_dbus_error('org.bluez.Error.Failed', 'Not connected');
-        return false;
+        return;
     }
     if (options.requirePairing && !phone.paired) {
-        invocation.return_dbus_error('org.bluez.Error.NotPermitted', 'Not paired');
-        return false;
+        if (!options.implicitPairing) {
+            invocation.return_dbus_error('org.bluez.Error.NotPermitted', 'Not paired');
+            return;
+        }
+        log('ImplicitPairing');
+        if (options.pairingIgnored)
+            return; // the caller times out
+        later(1000, () => {
+            completePairing();
+            then();
+        });
+        return;
     }
-    return true;
+    then();
 }
 
 function notifyValue() {
@@ -357,26 +520,25 @@ const characteristic = {
     },
     ReadValueAsync(params, invocation) {
         log('ReadValue');
-        if (!checkAccess(invocation))
-            return;
-        invocation.return_value(new GLib.Variant('(ay)', [[phone.hotspot ? 1 : 0]]));
+        withAccess(invocation, () =>
+            invocation.return_value(new GLib.Variant('(ay)', [[phone.hotspot ? 1 : 0]])));
     },
     WriteValueAsync([value], invocation) {
         const bytes = Array.from(value);
         log(`WriteValue:${bytes.join(',')}`);
-        if (!checkAccess(invocation))
-            return;
-        phone.hotspot = bytes[0] === 1;
-        invocation.return_value(null);
-        notifyValue();
+        withAccess(invocation, () => {
+            phone.hotspot = bytes[0] === 1;
+            invocation.return_value(null);
+            notifyValue();
+        });
     },
     StartNotifyAsync(params, invocation) {
         log('StartNotify');
-        if (!checkAccess(invocation))
-            return;
-        phone.subscribers.add(invocation.get_sender());
-        changed(characteristic, 'Notifying', 'b', true);
-        invocation.return_value(null);
+        withAccess(invocation, () => {
+            phone.subscribers.add(invocation.get_sender());
+            changed(characteristic, 'Notifying', 'b', true);
+            invocation.return_value(null);
+        });
     },
     StopNotifyAsync(params, invocation) {
         log('StopNotify');
@@ -391,7 +553,7 @@ function exportPhone() {
     const interfaces = [[DEVICE_XML, device]];
     if (options.leBearer)
         interfaces.push([LE_BEARER_XML, leBearer]);
-    exportObject(phone.path, interfaces);
+    phone.object = exportObject(phone.path, interfaces);
     phone.exported = true;
 }
 
@@ -439,7 +601,7 @@ function disconnectPhone() {
     }
     phone.resolved = false;
     changed(device, 'ServicesResolved', 'b', false);
-    changed(device, 'Connected', 'b', false);
+    changed(device, 'Connected', 'b', device.Connected);
     changed(leBearer, 'Connected', 'b', false);
 }
 
@@ -461,13 +623,16 @@ const control = {
     },
     Status() {
         const {path, address, paired, trusted, connected, notifying, hotspot} = phone;
-        return JSON.stringify({path, address, paired, trusted, connected, notifying, hotspot});
+        return JSON.stringify({path, address, paired, trusted, connected, notifying, hotspot,
+            classic: classic.connected, classicObject: classic.exported});
     },
 };
 
 exportObject(ADAPTER_PATH, [[ADAPTER_XML, adapter]]);
 if (options.paired)
     exportPhone();
+if (options.classic)
+    exportClassic();
 
 const busType = GLib.getenv('EASYSPOT_MOCK_BUS') === 'system'
     ? Gio.BusType.SYSTEM : Gio.BusType.SESSION;

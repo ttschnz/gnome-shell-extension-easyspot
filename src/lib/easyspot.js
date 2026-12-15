@@ -26,6 +26,10 @@ const RESOLVE_TIMEOUT_MS = 15000;
 // also start pairing on its own from inside a read or write.
 const PAIR_TIMEOUT_MS = 60000;
 const IO_TIMEOUT_MS = 60000;
+// BlueZ pairs on its own when a read or write needs encryption, without an
+// error first; the operation then waits for the user to accept on the phone.
+const PAIRING_HINT_DELAY_MS = 3000;
+const PAIRING_HINT = 'Accept the pairing request on your phone';
 
 /** An error whose message is meant to be shown to the user as is. */
 export class UserError extends Error {
@@ -119,6 +123,8 @@ export const HotspotController = GObject.registerClass({
         this._phonesChangedId = 0;
         this._lastRefresh = 0;
         this._discoveryTimeout = DISCOVERY_TIMEOUT_MS;
+        this._ioTimeout = IO_TIMEOUT_MS;
+        this._pairingHintDelay = PAIRING_HINT_DELAY_MS;
         this._listenerId = this._bluez.connect(
             (path, ifaces, changed) => this._onBluezChanged(path, ifaces, changed));
     }
@@ -207,12 +213,17 @@ export const HotspotController = GObject.registerClass({
         return this._bluez.getObjects(Bluez.DEVICE_IFACE)
             .filter(({path, props}) => withService.has(path) ||
                 (props.UUIDs ?? []).some(u => u.toLowerCase() === SERVICE_UUID))
-            .map(({path, props}) => ({
+            .map(({path, props}) => ({path, props, link: this._link(path)}))
+            // EasySpot only works over LE. A phone's classic entry can list
+            // the service too (Android publishes it in SDP), but its GATT
+            // objects never appear there.
+            .filter(({path, link}) => link.le !== false || withService.has(path))
+            .map(({path, props, link}) => ({
                 path,
                 address: (props.Address ?? '').toUpperCase(),
                 name: props.Alias || props.Name || props.Address || path,
-                paired: !!(props.Paired || props.Bonded),
-                connected: !!props.Connected,
+                paired: link.paired,
+                connected: link.connected,
                 rssi: props.RSSI ?? null,
                 adapter: props.Adapter,
             }))
@@ -335,6 +346,46 @@ export const HotspotController = GObject.registerClass({
             throw new UserError('Bluetooth is off');
     }
 
+    /**
+     * The device's LE link. Device1.Connected and Device1.Paired also count
+     * a classic (BR/EDR) link, such as the one a phone opens for audio. With
+     * the bearer interfaces (BlueZ >= 5.84, Experimental = true), Bearer.LE1
+     * exists only for devices BlueZ knows to do LE, and carries the LE state.
+     *
+     * @param {string} path - device object path
+     * @returns {{le: boolean|null, connected: boolean, paired: boolean}} le is
+     *   false for a device BlueZ knows only over classic Bluetooth, null
+     *   without bearer interfaces (then Device1 is all there is)
+     */
+    _link(path) {
+        const le = this._bluez.getProps(path, Bluez.LE_BEARER_IFACE);
+        if (le)
+            return {le: true, connected: !!le.Connected, paired: !!(le.Paired || le.Bonded)};
+        if (this._bluez.getProps(path, Bluez.BREDR_BEARER_IFACE))
+            return {le: false, connected: false, paired: false};
+        const device = this._bluez.getProps(path, Bluez.DEVICE_IFACE);
+        return {
+            le: null,
+            connected: !!device?.Connected,
+            paired: !!(device?.Paired || device?.Bonded),
+        };
+    }
+
+    /**
+     * Whether BlueZ knows the phone with this address only over classic
+     * Bluetooth. It then has no LE keys for it and cannot tell that the
+     * phone's private LE addresses are the same phone: its advertisements
+     * show up as another, unpaired device until the phone pairs over LE.
+     *
+     * @param {string} address - identity address
+     * @returns {boolean}
+     */
+    _knownOnlyOverClassic(address) {
+        return this._bluez.getObjects(Bluez.DEVICE_IFACE).some(({path, props}) =>
+            (props.Address ?? '').toUpperCase() === address &&
+            this._link(path).le === false);
+    }
+
     _onBluezChanged(path, ifaces, changed) {
         if (path === null || ifaces.includes(Bluez.ADAPTER_IFACE))
             this._syncAdapter();
@@ -347,10 +398,20 @@ export const HotspotController = GObject.registerClass({
 
         if (path !== null && path === this._devicePath) {
             const device = this._bluez.getProps(path, Bluez.DEVICE_IFACE);
-            if (!device || device.Connected === false)
-                this._forgetLink(!device);
+            // The LE link's own interface when there is one: Device1.Connected
+            // also covers a classic link.
+            const linkIface = this._bluez.getProps(path, Bluez.LE_BEARER_IFACE)
+                ? Bluez.LE_BEARER_IFACE : Bluez.DEVICE_IFACE;
+            if (!device)
+                this._forgetLink(true);
+            else if (ifaces.includes(linkIface) && changed?.Connected === false)
+                this._forgetLink(false);
             else if (changed && ('Alias' in changed || 'Name' in changed))
                 this._set('phone', device.Alias || device.Name || this.phone);
+            // BlueZ may pair on its own inside a read or write; the change
+            // can arrive after that call has returned.
+            if (device && changed?.Paired === true)
+                this._rememberPhone();
         }
 
         if (path === null ||
@@ -395,9 +456,16 @@ export const HotspotController = GObject.registerClass({
         const pick = () => {
             const phones = this.phones.filter(p =>
                 p.connected || p.paired || p.rssi !== null);
-            if (this.address)
-                return phones.find(p => p.address === this.address) ?? null;
-            return phones[0] ?? null;
+            if (!this.address)
+                return phones[0] ?? null;
+            const chosen = phones.find(p => p.address === this.address);
+            if (chosen)
+                return chosen;
+            // The chosen phone may be advertising under a private address
+            // BlueZ cannot resolve yet; pairing over LE links the two.
+            if (this._knownOnlyOverClassic(this.address))
+                return phones.find(p => !p.paired && p.rssi !== null) ?? null;
+            return null;
         };
 
         let phone = pick();
@@ -450,20 +518,19 @@ export const HotspotController = GObject.registerClass({
         this._checkAdapter();
 
         if (this._charPath && this._bluez.getProps(this._charPath, Bluez.GATT_CHARACTERISTIC_IFACE) &&
-            this._bluez.getProps(this._devicePath, Bluez.DEVICE_IFACE)?.Connected)
+            this._link(this._devicePath).connected)
             return this._charPath;
 
         const phone = await this._findPhone();
         this._devicePath = phone.path;
         this._set('phone', phone.name);
 
-        const device = this._bluez.getProps(phone.path, Bluez.DEVICE_IFACE);
-        if (!device.Connected) {
+        const link = this._link(phone.path);
+        if (!link.connected) {
             this._set('status', 'Connecting…');
             // Bearer.LE1 (BlueZ >= 5.84, experimental) connects only the LE
             // link; Device1.Connect could pick BR/EDR on a dual-mode phone.
-            const le = this._bluez.getProps(phone.path, Bluez.LE_BEARER_IFACE) !== null;
-            const iface = le ? Bluez.LE_BEARER_IFACE : Bluez.DEVICE_IFACE;
+            const iface = link.le ? Bluez.LE_BEARER_IFACE : Bluez.DEVICE_IFACE;
             this._weConnected = true;
             try {
                 await this._bluez.call(phone.path, iface, 'Connect', null,
@@ -489,14 +556,33 @@ export const HotspotController = GObject.registerClass({
     }
 
     async _withPairing(operation) {
+        const path = this._devicePath;
+        const unpaired = !this._link(path).paired;
+        let hintId = 0;
+        const cancelHint = () => {
+            if (hintId)
+                GLib.source_remove(hintId);
+            hintId = 0;
+        };
+        if (unpaired) {
+            hintId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this._pairingHintDelay, () => {
+                hintId = 0;
+                this._set('status', PAIRING_HINT);
+                return GLib.SOURCE_REMOVE;
+            });
+        }
         try {
             return await operation();
         } catch (e) {
+            cancelHint();
+            if (unpaired && e instanceof Bluez.BluezError && e.dbusName === 'Timeout' &&
+                !this._link(path).paired) {
+                throw new UserError(
+                    'No answer from the phone. Accept its pairing request and try again', e);
+            }
             if (!isPairingError(e))
                 throw e;
-            const path = this._devicePath;
-            const device = this._bluez.getProps(path, Bluez.DEVICE_IFACE);
-            if (device?.Paired) {
+            if (this._link(path).paired) {
                 // Either the phone forgot the bond, or EasySpot's MITM protection
                 // wants a passkey-confirmed pairing (not supported yet).
                 throw new UserError(
@@ -504,7 +590,7 @@ export const HotspotController = GObject.registerClass({
                     'or turn off MITM protection in EasySpot', e);
             }
 
-            this._set('status', 'Accept the pairing request on your phone');
+            this._set('status', PAIRING_HINT);
             try {
                 await this._bluez.call(path, Bluez.DEVICE_IFACE, 'Pair', null,
                     {timeout: PAIR_TIMEOUT_MS});
@@ -517,6 +603,7 @@ export const HotspotController = GObject.registerClass({
                 new GLib.Variant('b', true)).catch(() => {});
             return await operation();
         } finally {
+            cancelHint();
             this._rememberPhone();
         }
     }
@@ -531,7 +618,7 @@ export const HotspotController = GObject.registerClass({
     async _read(charPath) {
         const reply = await this._bluez.call(charPath, Bluez.GATT_CHARACTERISTIC_IFACE,
             'ReadValue', new GLib.Variant('(a{sv})', [{}]),
-            {timeout: IO_TIMEOUT_MS, replyType: '(ay)'});
+            {timeout: this._ioTimeout, replyType: '(ay)'});
         const [value] = reply.deepUnpack();
         return Array.from(value);
     }
@@ -541,7 +628,7 @@ export const HotspotController = GObject.registerClass({
             'WriteValue', new GLib.Variant('(aya{sv})', [
                 [enabled ? 1 : 0],
                 {type: new GLib.Variant('s', 'request')},
-            ]), {timeout: IO_TIMEOUT_MS});
+            ]), {timeout: this._ioTimeout});
     }
 
     async _startNotify(charPath) {

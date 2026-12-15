@@ -89,12 +89,22 @@ notifications, gives the current state.
 The extension uses BlueZ over D-Bus:
 
 1. **Find the phone.** It uses the paired phone, or searches for one that
-   advertises the EasySpot service.
+   advertises the EasySpot service. Only LE counts: a phone that is also
+   connected over classic Bluetooth, for audio for example, lists the service
+   there too, but GATT only works over LE. If BlueZ knows the chosen phone only
+   over classic Bluetooth, it has no LE keys and cannot recognise the phone's
+   private LE address. The extension then uses an unpaired phone that
+   advertises EasySpot; pairing over LE links the two.
 2. **Connect over LE.** It waits for BlueZ to resolve the phone's services.
+   With BlueZ's bearer interfaces (5.84 and later, `Experimental = true`), it
+   connects and checks the LE link alone: `Device1.Connected` also counts the
+   classic link.
 3. **Pair if needed.** If a read or write fails with "Not paired", it pairs
-   and marks the phone trusted. It then stores the phone's identity address
-   in the setting `device-address`, because the phone's advertised address
-   changes regularly.
+   and marks the phone trusted. BlueZ may also pair on its own inside the read
+   or write; if that takes more than 3 seconds, the toggle asks you to accept
+   the pairing request on the phone. It then stores the phone's identity
+   address in the setting `device-address`, because the phone's advertised
+   address changes regularly.
 4. **Read, write and subscribe.** It reads or writes the characteristic, then
    subscribes to its notifications.
 5. **Disconnect when idle.** It disconnects after `linger-time` seconds (default 30).

@@ -98,6 +98,7 @@ async function withMock(env, test) {
     const controller = (props = {}) => {
         const c = new HotspotController({connection: bus, linger: 30, ...props});
         c._discoveryTimeout = 1500;
+        c._pairingHintDelay = 300;
         controllers.push(c);
         return c;
     };
@@ -181,6 +182,78 @@ const tests = {
             const calls = await mockCalls();
             assertEqual(calls, ['LE1.Connect', 'ReadValue', 'StartNotify', 'StopNotify',
                 'LE1.Disconnect'], 'BlueZ calls');
+        });
+    },
+
+    async 'uses LE when the phone is also connected over classic Bluetooth'() {
+        await withMock({CLASSIC: '1', LE_BEARER: '1', REQUIRE_PAIRING: '1'}, async controller => {
+            // As on a laptop the phone connects to for audio: its classic entry
+            // is paired and connected, lists the service (SDP), and is the
+            // remembered phone, while BlueZ has no LE keys for it.
+            const c = controller({address: IDENTITY_ADDRESS});
+            await c.start();
+            assertEqual(c.phones, [], 'the classic-only entry is not offered');
+
+            await c.setHotspot(true);
+            assertEqual(c.state, State.ON, 'state');
+            assertEqual(c.address, IDENTITY_ADDRESS, 'remembered address');
+            assertEqual(await mockCalls(), [
+                'SetDiscoveryFilter:Transport,UUIDs',
+                'StartDiscovery',
+                'PhoneFound',
+                'StopDiscovery',
+                'SetDiscoveryFilter:',
+                'LE1.Connect',
+                'WriteValue:1',
+                'Device1.Pair',
+                'MergeClassic',
+                'Trusted:true',
+                'WriteValue:1',
+                'StartNotify',
+            ], 'BlueZ calls');
+            let phone = await mockStatus();
+            assert(phone.hotspot && phone.paired && phone.classic && !phone.classicObject,
+                `merged with the classic entry (${JSON.stringify(phone)})`);
+
+            // Only the LE link drops; Device1.Connected stays true for the
+            // classic one, so the next operation has to reconnect over LE.
+            await c.release();
+            phone = await mockStatus();
+            assert(!phone.connected && phone.classic, 'classic link left');
+            await c.refresh();
+            assertEqual(c.state, State.ON, 'state after refresh');
+            assertEqual((await mockCalls()).slice(-5),
+                ['StopNotify', 'LE1.Disconnect', 'LE1.Connect', 'ReadValue', 'StartNotify'],
+                'reconnected over LE');
+        });
+    },
+
+    async 'asks to accept the pairing BlueZ starts inside a write'() {
+        await withMock({IMPLICIT_PAIRING: '1'}, async controller => {
+            const c = controller();
+            await c.start();
+            const statuses = [];
+            c.connect('notify::status', () => statuses.push(c.status));
+            await c.setHotspot(true);
+            assertEqual(c.state, State.ON, 'state');
+            assert(statuses.includes('Accept the pairing request on your phone'),
+                `pairing prompt shown (${statuses})`);
+            assertEqual(c.status, '', 'status cleared');
+            const calls = await mockCalls();
+            assert(calls.includes('ImplicitPairing') && !calls.includes('Device1.Pair'),
+                `BlueZ paired by itself (${calls})`);
+            await waitUntil(() => c.address === IDENTITY_ADDRESS, 'remembered address');
+        });
+    },
+
+    async 'reports a pairing request nobody accepts'() {
+        await withMock({IMPLICIT_PAIRING: '1', PAIRING_IGNORED: '1'}, async controller => {
+            const c = controller();
+            c._ioTimeout = 1500;
+            await c.start();
+            await assertRejects(c.refresh(),
+                'No answer from the phone. Accept its pairing request and try again');
+            assert(!c.busy, 'not busy');
         });
     },
 
