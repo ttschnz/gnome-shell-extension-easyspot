@@ -94,11 +94,15 @@ The extension uses BlueZ over D-Bus:
    there too, but GATT only works over LE. If BlueZ knows the chosen phone only
    over classic Bluetooth, it has no LE keys and cannot recognise the phone's
    private LE address. The extension then uses an unpaired phone that
-   advertises EasySpot; pairing over LE links the two.
-2. **Connect over LE.** It waits for BlueZ to resolve the phone's services.
-   With BlueZ's bearer interfaces (5.84 and later, `Experimental = true`), it
-   connects and checks the LE link alone: `Device1.Connected` also counts the
-   classic link.
+   advertises EasySpot. Pairing over LE gives that entry the phone's identity
+   address; BlueZ keeps the classic entry separately, and the menu lists the
+   phone once.
+2. **Connect over LE.** It connects while a discovery runs: some controllers
+   never connect to a bonded phone with a private address from the passive
+   scan the kernel uses otherwise. It then waits for BlueZ to resolve the
+   phone's services. With BlueZ's bearer interfaces (5.84 and later,
+   `Experimental = true`), it connects and checks the LE link alone:
+   `Device1.Connected` also counts the classic link.
 3. **Pair if needed.** If a read or write fails with "Not paired", it pairs
    and marks the phone trusted. BlueZ may also pair on its own inside the read
    or write; if that takes more than 3 seconds, the toggle asks you to accept

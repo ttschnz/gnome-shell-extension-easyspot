@@ -11,9 +11,14 @@
 // classic Bluetooth (BR/EDR), as for phone audio, and BlueZ has no LE keys for
 // it: a second device object with the identity address lists the EasySpot
 // service (Android publishes it in SDP) but never gets GATT objects, and the
-// LE advertisements come from the random address. Pairing over LE merges the
-// two like BlueZ's device_merge_duplicate(): the LE device takes the identity
-// address and the classic link, the classic-only object goes away.
+// LE advertisements come from the random address. Pairing over LE gives the
+// LE device the identity address but, as BlueZ 5.87 does, does not merge the
+// two: the classic object stays with its link and gets an LE bearer of its
+// own that is neither paired nor connected.
+//
+// With EASYSPOT_MOCK_PASSIVE_CONNECT_FAILS=1, connecting to the paired phone
+// only works while a discovery runs, as with a MediaTek MT7922 controller on
+// Linux 6.18: the passive scan never resolves the phone's private address.
 //
 // With EASYSPOT_MOCK_IMPLICIT_PAIRING=1, a read or write that needs pairing
 // does not fail with "Not paired": BlueZ pairs on its own and the call waits,
@@ -26,7 +31,8 @@
 // EASYSPOT_MOCK_REQUIRE_PAIRING, EASYSPOT_MOCK_LE_BEARER (bearer interfaces,
 // BlueZ Experimental), EASYSPOT_MOCK_REACHABLE, EASYSPOT_MOCK_PAIR_FAILS,
 // EASYSPOT_MOCK_POWERED, EASYSPOT_MOCK_HOTSPOT, EASYSPOT_MOCK_CLASSIC,
-// EASYSPOT_MOCK_IMPLICIT_PAIRING, EASYSPOT_MOCK_PAIRING_IGNORED.
+// EASYSPOT_MOCK_IMPLICIT_PAIRING, EASYSPOT_MOCK_PAIRING_IGNORED,
+// EASYSPOT_MOCK_PASSIVE_CONNECT_FAILS.
 //
 // Test control on /org/easyspot/Mock (org.easyspot.Mock1): SetHotspot(b) changes
 // the state on the "phone" side, SetOption(s, b) changes an option, Calls()
@@ -60,6 +66,7 @@ const options = {
     classic: flag('CLASSIC', false),
     implicitPairing: flag('IMPLICIT_PAIRING', false),
     pairingIgnored: flag('PAIRING_IGNORED', false),
+    passiveConnectFails: flag('PASSIVE_CONNECT_FAILS', false),
 };
 
 const phone = {
@@ -72,8 +79,6 @@ const phone = {
     resolved: false,
     named: options.paired,
     hotspot: flag('HOTSPOT', false),
-    // Took over the classic link when LE pairing merged the two devices
-    merged: false,
     object: null,
     // D-Bus clients subscribed to notifications (BlueZ tracks them per client)
     subscribers: new Set(),
@@ -87,6 +92,7 @@ const classic = {
     exported: false,
     path: `${ADAPTER_PATH}/dev_${IDENTITY_ADDRESS.replaceAll(':', '_')}`,
     connected: true,
+    object: null,
 };
 
 const calls = [];
@@ -285,9 +291,8 @@ const device = {
         phone.trusted = value;
         changed(device, 'Trusted', 'b', value);
     },
-    // Any link, like BlueZ: the LE one or, once merged, the classic one
     get Connected() {
-        return phone.connected || (phone.merged && classic.connected);
+        return phone.connected;
     },
     get ServicesResolved() {
         return phone.resolved;
@@ -296,8 +301,6 @@ const device = {
         const uuids = [SERVICE_UUID];
         if (phone.resolved || phone.paired)
             uuids.push('00001800-0000-1000-8000-00805f9b34fb', '00001801-0000-1000-8000-00805f9b34fb');
-        if (phone.merged)
-            uuids.push(...CLASSIC_UUIDS.slice(1));
         return uuids;
     },
     RSSI: -58,
@@ -366,7 +369,7 @@ function completePairing() {
     changed(device, 'Alias', 's', PHONE_NAME);
     changed(leBearer, 'Paired', 'b', true);
     if (classic.exported)
-        mergeClassic();
+        addLeBearerToClassic();
 }
 
 const classicDevice = {
@@ -438,12 +441,8 @@ function connectClassic(invocation) {
 
 function setClassicConnected(value) {
     classic.connected = value;
-    if (classic.exported) {
-        changed(classicDevice, 'Connected', 'b', value);
-        changed(classicDevice, 'ServicesResolved', 'b', value);
-    } else if (phone.merged) {
-        changed(device, 'Connected', 'b', device.Connected);
-    }
+    changed(classicDevice, 'Connected', 'b', value);
+    changed(classicDevice, 'ServicesResolved', 'b', value);
     changed(bredrBearer, 'Connected', 'b', value);
 }
 
@@ -451,23 +450,33 @@ function exportClassic() {
     const interfaces = [[CLASSIC_DEVICE_XML, classicDevice]];
     if (options.leBearer)
         interfaces.push([BREDR_BEARER_XML, bredrBearer]);
-    exportObject(classic.path, interfaces);
+    classic.object = exportObject(classic.path, interfaces);
     classic.exported = true;
 }
 
-// BlueZ's device_merge_duplicate(): the device that now has the identity
-// address takes over the classic one, which is removed.
-function mergeClassic() {
-    log('MergeClassic');
-    manager.unexport(classic.path);
-    classic.exported = false;
-    phone.merged = true;
-    if (options.leBearer) {
-        bredrBearer.skeleton = Gio.DBusExportedObject.wrapJSObject(BREDR_BEARER_XML, bredrBearer);
-        phone.object.add_interface(bredrBearer.skeleton);
-    }
-    changed(device, 'UUIDs', 'as', device.UUIDs);
-    changed(device, 'Connected', 'b', device.Connected);
+// What BlueZ 5.87 does to the classic object once the phone pairs over LE:
+// it learns the phone does LE too, but its LE bearer stays unpaired.
+const classicLeBearer = {
+    Adapter: ADAPTER_PATH,
+    Paired: false,
+    Bonded: false,
+    Connected: false,
+    ConnectAsync(params, invocation) {
+        log('Classic.LE1.Connect');
+        later(500, () => invocation.return_dbus_error('org.bluez.Error.Failed',
+            'le-connection-abort-by-local'));
+    },
+    DisconnectAsync(params, invocation) {
+        invocation.return_value(null);
+    },
+};
+
+function addLeBearerToClassic() {
+    log('ClassicGetsLE1');
+    if (!options.leBearer)
+        return;
+    classicLeBearer.skeleton = Gio.DBusExportedObject.wrapJSObject(LE_BEARER_XML, classicLeBearer);
+    classic.object.add_interface(classicLeBearer.skeleton);
 }
 
 const service = {
@@ -566,7 +575,8 @@ function connectPhone(invocation) {
         invocation.return_dbus_error('org.bluez.Error.NotReady', 'Resource Not Ready');
         return;
     }
-    if (!options.reachable) {
+    if (!options.reachable || (options.passiveConnectFails && phone.paired && !discovering)) {
+        log('ConnectTimeout');
         later(500, () => invocation.return_dbus_error('org.bluez.Error.Failed',
             'le-connection-abort-by-local'));
         return;

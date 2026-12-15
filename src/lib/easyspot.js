@@ -233,7 +233,11 @@ export const HotspotController = GObject.registerClass({
                 b.connected - a.connected ||
                 b.paired - a.paired ||
                 (b.rssi ?? -999) - (a.rssi ?? -999) ||
-                a.name.localeCompare(b.name));
+                a.name.localeCompare(b.name))
+            // Pairing over LE does not merge the phone's classic entry into
+            // the LE one: both end up with the identity address. Keep the
+            // first, which sorts the LE link that is paired or seen first.
+            .filter((phone, i, all) => all.findIndex(p => p.address === phone.address) === i);
     }
 
     /** Reads the hotspot state and follows its changes for a while. */
@@ -483,6 +487,23 @@ export const HotspotController = GObject.registerClass({
     }
 
     async _discover(timeoutMs, predicate) {
+        await this._whileDiscovering(async () => {
+            try {
+                await this._bluez.waitFor(predicate, timeoutMs);
+            } catch (e) {
+                if (e.dbusName !== 'Timeout')
+                    throw e;
+            }
+        });
+    }
+
+    /**
+     * Runs an operation while this client discovers EasySpot phones over LE.
+     *
+     * @param {function(): Promise} operation - what to do meanwhile
+     * @returns {Promise} the operation's result
+     */
+    async _whileDiscovering(operation) {
         const adapter = this._adapterPath();
         await this._bluez.call(adapter, Bluez.ADAPTER_IFACE, 'SetDiscoveryFilter',
             new GLib.Variant('(a{sv})', [{
@@ -496,10 +517,7 @@ export const HotspotController = GObject.registerClass({
                 throw e;
         }
         try {
-            await this._bluez.waitFor(predicate, timeoutMs);
-        } catch (e) {
-            if (e.dbusName !== 'Timeout')
-                throw e;
+            return await operation();
         } finally {
             await this._bluez.call(adapter, Bluez.ADAPTER_IFACE, 'StopDiscovery')
                 .catch(() => {});
@@ -533,8 +551,14 @@ export const HotspotController = GObject.registerClass({
             const iface = link.le ? Bluez.LE_BEARER_IFACE : Bluez.DEVICE_IFACE;
             this._weConnected = true;
             try {
-                await this._bluez.call(phone.path, iface, 'Connect', null,
-                    {timeout: CONNECT_TIMEOUT_MS});
+                // Without a discovery the kernel connects from a passive scan
+                // that lets the controller resolve the phone's private address.
+                // Some controllers never manage that for a bonded phone (a
+                // MediaTek MT7922 with Linux 6.18: no connection in 35 s);
+                // during a discovery the kernel resolves it and connects in
+                // seconds.
+                await this._whileDiscovering(() => this._bluez.call(phone.path, iface,
+                    'Connect', null, {timeout: CONNECT_TIMEOUT_MS}));
             } catch (e) {
                 if (e.dbusName !== 'org.bluez.Error.AlreadyConnected') {
                     // Also cancels a connection attempt still in progress.

@@ -149,7 +149,11 @@ const tests = {
                 'PhoneFound',
                 'StopDiscovery',
                 'SetDiscoveryFilter:',
+                'SetDiscoveryFilter:Transport,UUIDs',
+                'StartDiscovery',
                 'Device1.Connect',
+                'StopDiscovery',
+                'SetDiscoveryFilter:',
                 'WriteValue:1',
                 'Device1.Pair',
                 'Trusted:true',
@@ -172,21 +176,34 @@ const tests = {
         });
     },
 
-    async 'connects to a paired phone directly over the LE bearer'() {
-        await withMock({PAIRED: '1', LE_BEARER: '1'}, async controller => {
+    async 'connects to a paired phone over the LE bearer while discovering'() {
+        // Some controllers only connect to a bonded phone with private
+        // addresses while a discovery runs.
+        await withMock({PAIRED: '1', LE_BEARER: '1', PASSIVE_CONNECT_FAILS: '1'}, async controller => {
             const c = controller({address: IDENTITY_ADDRESS});
             await c.start();
             await c.refresh();
             assertEqual(c.state, State.OFF, 'state');
             await c.release();
             const calls = await mockCalls();
-            assertEqual(calls, ['LE1.Connect', 'ReadValue', 'StartNotify', 'StopNotify',
-                'LE1.Disconnect'], 'BlueZ calls');
+            assertEqual(calls, [
+                'SetDiscoveryFilter:Transport,UUIDs',
+                'StartDiscovery',
+                'LE1.Connect',
+                'StopDiscovery',
+                'SetDiscoveryFilter:',
+                'ReadValue',
+                'StartNotify',
+                'StopNotify',
+                'LE1.Disconnect',
+            ], 'BlueZ calls');
         });
     },
 
     async 'uses LE when the phone is also connected over classic Bluetooth'() {
-        await withMock({CLASSIC: '1', LE_BEARER: '1', REQUIRE_PAIRING: '1'}, async controller => {
+        await withMock({
+            CLASSIC: '1', LE_BEARER: '1', REQUIRE_PAIRING: '1', PASSIVE_CONNECT_FAILS: '1',
+        }, async controller => {
             // As on a laptop the phone connects to for audio: its classic entry
             // is paired and connected, lists the service (SDP), and is the
             // remembered phone, while BlueZ has no LE keys for it.
@@ -203,17 +220,24 @@ const tests = {
                 'PhoneFound',
                 'StopDiscovery',
                 'SetDiscoveryFilter:',
+                'SetDiscoveryFilter:Transport,UUIDs',
+                'StartDiscovery',
                 'LE1.Connect',
+                'StopDiscovery',
+                'SetDiscoveryFilter:',
                 'WriteValue:1',
                 'Device1.Pair',
-                'MergeClassic',
+                'ClassicGetsLE1',
                 'Trusted:true',
                 'WriteValue:1',
                 'StartNotify',
             ], 'BlueZ calls');
             let phone = await mockStatus();
-            assert(phone.hotspot && phone.paired && phone.classic && !phone.classicObject,
-                `merged with the classic entry (${JSON.stringify(phone)})`);
+            assert(phone.hotspot && phone.paired && phone.classic && phone.classicObject,
+                `paired over LE, classic entry left as is (${JSON.stringify(phone)})`);
+            // Both entries now have the identity address and an LE bearer.
+            assertEqual(c.phones.map(p => [p.path, p.paired]), [[phone.path, true]],
+                'listed once, as the paired LE entry');
 
             // Only the LE link drops; Device1.Connected stays true for the
             // classic one, so the next operation has to reconnect over LE.
@@ -222,9 +246,17 @@ const tests = {
             assert(!phone.connected && phone.classic, 'classic link left');
             await c.refresh();
             assertEqual(c.state, State.ON, 'state after refresh');
-            assertEqual((await mockCalls()).slice(-5),
-                ['StopNotify', 'LE1.Disconnect', 'LE1.Connect', 'ReadValue', 'StartNotify'],
-                'reconnected over LE');
+            assertEqual((await mockCalls()).slice(-9), [
+                'StopNotify',
+                'LE1.Disconnect',
+                'SetDiscoveryFilter:Transport,UUIDs',
+                'StartDiscovery',
+                'LE1.Connect',
+                'StopDiscovery',
+                'SetDiscoveryFilter:',
+                'ReadValue',
+                'StartNotify',
+            ], 'reconnected over LE, not the classic entry');
         });
     },
 
