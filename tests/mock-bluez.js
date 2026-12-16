@@ -20,6 +20,11 @@
 // only works while a discovery runs, as with a MediaTek MT7922 controller on
 // Linux 6.18: the passive scan never resolves the phone's private address.
 //
+// With EASYSPOT_MOCK_NETWORK=1 the app is a version that reports the phone's
+// mobile network in a second characteristic (5G, 3 of 4 bars, at first); it
+// follows the network only while a client subscribes, as the app does. Without
+// it, the app is an older version that only has the hotspot characteristic.
+//
 // With EASYSPOT_MOCK_IMPLICIT_PAIRING=1, a read or write that needs pairing
 // does not fail with "Not paired": BlueZ pairs on its own and the call waits,
 // as with BlueZ 5.87 and Android, until the user accepts on the phone (after
@@ -32,17 +37,20 @@
 // BlueZ Experimental), EASYSPOT_MOCK_REACHABLE, EASYSPOT_MOCK_PAIR_FAILS,
 // EASYSPOT_MOCK_POWERED, EASYSPOT_MOCK_HOTSPOT, EASYSPOT_MOCK_CLASSIC,
 // EASYSPOT_MOCK_IMPLICIT_PAIRING, EASYSPOT_MOCK_PAIRING_IGNORED,
-// EASYSPOT_MOCK_PASSIVE_CONNECT_FAILS.
+// EASYSPOT_MOCK_PASSIVE_CONNECT_FAILS, EASYSPOT_MOCK_NETWORK.
 //
 // Test control on /org/easyspot/Mock (org.easyspot.Mock1): SetHotspot(b) changes
-// the state on the "phone" side, SetOption(s, b) changes an option, Calls()
-// lists the BlueZ calls received, Status() returns the phone state as JSON.
+// the state on the "phone" side, SetNetwork(yyy) its signal level, network type
+// and override network type, DropLink() ends the LE link from the phone side,
+// SetOption(s, b) changes an option, Calls() lists the BlueZ calls received,
+// Status() returns the phone state as JSON.
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
 const SERVICE_UUID = '7baad717-1551-45e1-b852-78d20c7211ec';
 const CHARACTERISTIC_UUID = '47436878-5308-40f9-9c29-82c2cb87f595';
+const NETWORK_CHARACTERISTIC_UUID = 'd14b185a-14ad-4470-a3b9-76b2ac5a9822';
 const ADAPTER_PATH = '/org/bluez/hci0';
 const RANDOM_ADDRESS = '5A:11:22:33:44:55';
 const IDENTITY_ADDRESS = 'AA:BB:CC:DD:EE:01';
@@ -67,6 +75,7 @@ const options = {
     implicitPairing: flag('IMPLICIT_PAIRING', false),
     pairingIgnored: flag('PAIRING_IGNORED', false),
     passiveConnectFails: flag('PASSIVE_CONNECT_FAILS', false),
+    network: flag('NETWORK', false),
 };
 
 const phone = {
@@ -85,6 +94,10 @@ const phone = {
     get notifying() {
         return this.subscribers.size > 0;
     },
+    // Mobile network: signal level, Android network type (13 LTE) and
+    // override network type (3: 5G on top of LTE)
+    network: [3, 13, 3],
+    networkSubscribers: new Set(),
 };
 
 // The phone's classic-only device object (EASYSPOT_MOCK_CLASSIC)
@@ -175,6 +188,12 @@ const CHARACTERISTIC_XML = iface('org.bluez.GattCharacteristic1', `
 
 const CONTROL_XML = iface('org.easyspot.Mock1', `
     <method name="SetHotspot"><arg name="enabled" type="b" direction="in"/></method>
+    <method name="SetNetwork">
+      <arg name="level" type="y" direction="in"/>
+      <arg name="type" type="y" direction="in"/>
+      <arg name="override" type="y" direction="in"/>
+    </method>
+    <method name="DropLink"/>
     <method name="SetOption">
       <arg name="name" type="s" direction="in"/>
       <arg name="value" type="b" direction="in"/>
@@ -196,6 +215,7 @@ function exportObject(path, interfaces) {
 
 const servicePath = () => `${phone.path}/service0010`;
 const charPath = () => `${servicePath()}/char0011`;
+const networkCharPath = () => `${servicePath()}/char0014`;
 
 const adapter = {
     Address: '00:1A:7D:DA:71:13',
@@ -557,6 +577,49 @@ const characteristic = {
     },
 };
 
+const networkValue = () => [1, ...phone.network];
+
+function notifyNetwork() {
+    if (phone.networkSubscribers.size > 0)
+        changed(networkCharacteristic, 'Value', 'ay', networkValue());
+}
+
+const networkCharacteristic = {
+    UUID: NETWORK_CHARACTERISTIC_UUID,
+    Flags: ['read', 'notify'],
+    get Service() {
+        return servicePath();
+    },
+    get Value() {
+        return networkValue();
+    },
+    get Notifying() {
+        return phone.networkSubscribers.size > 0;
+    },
+    ReadValueAsync(params, invocation) {
+        log('Network.ReadValue');
+        withAccess(invocation, () =>
+            invocation.return_value(new GLib.Variant('(ay)', [networkValue()])));
+    },
+    WriteValueAsync(params, invocation) {
+        invocation.return_dbus_error('org.bluez.Error.NotPermitted', 'Write not permitted');
+    },
+    StartNotifyAsync(params, invocation) {
+        log('Network.StartNotify');
+        withAccess(invocation, () => {
+            phone.networkSubscribers.add(invocation.get_sender());
+            changed(networkCharacteristic, 'Notifying', 'b', true);
+            invocation.return_value(null);
+        });
+    },
+    StopNotifyAsync(params, invocation) {
+        log('Network.StopNotify');
+        phone.networkSubscribers.delete(invocation.get_sender());
+        changed(networkCharacteristic, 'Notifying', 'b', phone.networkSubscribers.size > 0);
+        invocation.return_value(null);
+    },
+};
+
 function exportPhone() {
     phone.path = `${ADAPTER_PATH}/dev_${phone.address.replaceAll(':', '_')}`;
     const interfaces = [[DEVICE_XML, device]];
@@ -591,6 +654,8 @@ function connectPhone(invocation) {
                 return;
             exportObject(servicePath(), [[SERVICE_XML, service]]);
             exportObject(charPath(), [[CHARACTERISTIC_XML, characteristic]]);
+            if (options.network)
+                exportObject(networkCharPath(), [[CHARACTERISTIC_XML, networkCharacteristic]]);
             phone.resolved = true;
             phone.named = true;
             changed(device, 'Alias', 's', PHONE_NAME);
@@ -605,8 +670,11 @@ function disconnectPhone() {
         return;
     phone.connected = false;
     phone.subscribers.clear();
+    phone.networkSubscribers.clear();
     if (phone.resolved) {
         manager.unexport(charPath());
+        if (options.network)
+            manager.unexport(networkCharPath());
         manager.unexport(servicePath());
     }
     phone.resolved = false;
@@ -621,6 +689,15 @@ const control = {
         phone.hotspot = enabled;
         notifyValue();
     },
+    SetNetwork(level, type, override) {
+        log(`Mock.SetNetwork:${level},${type},${override}`);
+        phone.network = [level, type, override];
+        notifyNetwork();
+    },
+    DropLink() {
+        log('Mock.DropLink');
+        disconnectPhone();
+    },
     SetOption(name, value) {
         log(`Mock.SetOption:${name}=${value}`);
         if (name === 'powered')
@@ -634,6 +711,7 @@ const control = {
     Status() {
         const {path, address, paired, trusted, connected, notifying, hotspot} = phone;
         return JSON.stringify({path, address, paired, trusted, connected, notifying, hotspot,
+            networkNotifying: phone.networkSubscribers.size > 0,
             classic: classic.connected, classicObject: classic.exported});
     },
 };

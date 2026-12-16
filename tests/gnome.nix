@@ -73,6 +73,8 @@ in
         environment = {
           EASYSPOT_MOCK_BUS = "system";
           EASYSPOT_MOCK_REQUIRE_PAIRING = "1";
+          # An app that reports the phone's network (5G, 3 of 4 bars)
+          EASYSPOT_MOCK_NETWORK = "1";
         };
         serviceConfig = {
           Type = "dbus";
@@ -115,12 +117,16 @@ in
 
       EXT = 'Main.extensionManager.lookup("${uuid}").stateObj'
       TOGGLE = EXT + ".indicator.toggle"
+      INDICATOR = EXT + ".indicator"
 
       def toggle_state():
           return shell_eval(
               "({checked: " + TOGGLE + ".checked, visible: " + TOGGLE + ".visible, "
               + "subtitle: " + TOGGLE + ".subtitle, title: " + TOGGLE + ".title, "
-              + "icon: " + EXT + ".indicator._indicator.visible, "
+              + "icon: " + INDICATOR + "._indicator.visible, "
+              + "signal: " + INDICATOR + "._signalIndicator.visible && "
+              + INDICATOR + "._signalIndicator.icon_name, "
+              + "type: " + INDICATOR + "._networkLabel.visible && " + INDICATOR + "._networkLabel.text, "
               + "state: " + EXT + ".controller.state, busy: " + EXT + ".controller.busy})")
 
       def mock(method, *args):
@@ -156,14 +162,31 @@ in
               + " | grep -q '.hotspot.:true'", timeout=60)
           machine.wait_until_succeeds(
               shell_is_true(TOGGLE + ".checked && !" + EXT + ".controller.busy"), timeout=30)
+          machine.wait_until_succeeds(shell_is_true(INDICATOR + "._signalIndicator.visible"), timeout=15)
           state = toggle_state()
           print(state)
-          assert state["checked"] and state["icon"] and state["subtitle"] == "Pixel 6a", state
+          assert state["checked"] and state["subtitle"] == "Pixel 6a", state
           calls = mock("Calls")
           print(calls)
           assert "Device1.Pair" in calls and "WriteValue:1" in calls, calls
           machine.sleep(1)
           machine.screenshot("2-hotspot-on")
+
+      with subtest("The top bar shows the phone's network like a SIM in the laptop"):
+          state = toggle_state()
+          assert state["signal"] == "network-cellular-signal-good-symbolic", state
+          assert state["type"] == "5G" and not state["icon"], state
+          mock("SetNetwork", "2", "13", "1")
+          machine.wait_until_succeeds(
+              shell_is_true(INDICATOR + '._networkLabel.text === "LTE+"'), timeout=15)
+          assert toggle_state()["signal"] == "network-cellular-signal-ok-symbolic"
+          # Kept connected to follow the network, beyond the 30 s linger time
+          machine.sleep(35)
+          status = mock("Status")
+          assert '"networkNotifying":true' in status, status
+          shell_eval("Main.panel.statusArea.quickSettings.menu.close()")
+          machine.sleep(1)
+          machine.screenshot("3-top-bar")
 
       with subtest("The paired phone is remembered in the extension's settings"):
           address = machine.succeed(run("dconf read /org/gnome/shell/extensions/easyspot/device-address")).strip()
@@ -172,15 +195,18 @@ in
       with subtest("A change made on the phone shows up"):
           mock("SetHotspot", "false")
           machine.wait_until_succeeds(shell_is_true("!" + TOGGLE + ".checked"), timeout=15)
-          assert not toggle_state()["icon"]
+          state = toggle_state()
+          assert not state["icon"] and not state["signal"] and not state["type"], state
 
       with subtest("The menu lists the phone"):
+          shell_eval("Main.panel.statusArea.quickSettings.menu.open()")
+          machine.sleep(1)
           shell_eval(TOGGLE + ".menu.open()")
           machine.sleep(1)
           labels = shell_eval(TOGGLE + "._phoneSection._getMenuItems().map(i => i.label.text)")
           print(labels)
           assert labels == ["Any Phone with EasySpot", "Pixel 6a"], labels
-          machine.screenshot("3-phone-menu")
+          machine.screenshot("4-phone-menu")
           shell_eval(TOGGLE + ".menu.close()")
           shell_eval("Main.panel.statusArea.quickSettings.menu.close()")
 
@@ -188,6 +214,7 @@ in
           out = machine.succeed(run("easyspot on"))
           assert out.strip() == "Hotspot of Pixel 6a is on", out
           assert machine.succeed(run("easyspot --quiet status")).strip() == "on"
+          assert machine.succeed(run("easyspot --quiet network")).strip() == "LTE+ 2/4"
           machine.wait_until_succeeds(shell_is_true(TOGGLE + ".checked"), timeout=15)
           machine.succeed(run("easyspot off"))
 

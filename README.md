@@ -10,12 +10,21 @@ can stay in your pocket.
   <img src="docs/phone-menu.png" alt="The toggle's menu listing the paired phone" width="320">
 </p>
 
+<p>
+  <img src="docs/top-bar.png" alt="Top bar showing LTE+ and two of four signal bars" width="210">
+</p>
+
 These screenshots come from the VM test, so the phone in them is simulated.
 
-- **Hotspot** toggle in Quick Settings; a panel icon while the hotspot is on.
+- **Hotspot** toggle in Quick Settings.
+- While the hotspot is on, the top bar shows the phone's mobile network, type
+  and signal, as if the SIM card were in the laptop. This needs an EasySpot
+  version that reports its network (see [below](#the-phones-network)); with
+  older ones it shows a hotspot icon instead.
 - The toggle's menu lists phones running EasySpot and lets you pick one.
 - Follows changes made on the phone while connected.
-- `easyspot on|off|toggle|status|scan` on the command line, using the same code.
+- `easyspot on|off|toggle|status|network|scan` on the command line, using the
+  same code.
 
 Supports GNOME Shell 50 and 51, and BlueZ 5.
 
@@ -72,6 +81,8 @@ Turning on…
 Hotspot of Pixel 6a is on
 $ easyspot status
 on
+$ easyspot network
+5G 3/4
 $ easyspot scan
 AA:BB:CC:DD:EE:01  Pixel 6a  (paired, selected)
 ```
@@ -115,6 +126,25 @@ The extension uses BlueZ over D-Bus:
 
 Opening Quick Settings re-reads the state if it is older than 30 seconds.
 
+### The phone's network
+
+Newer versions of the app ([ttschnz/EasySpot](https://github.com/ttschnz/EasySpot))
+have a second characteristic in the same service,
+`d14b185a-14ad-4470-a3b9-76b2ac5a9822` (read, notify). Its value is four
+bytes: a format version (1), the signal level from 0 to 4, Android's network
+type and its override network type (5G on top of LTE, for example). Later
+versions only append fields. The app only follows its network while a client
+subscribes.
+
+If the phone has this characteristic, the extension reads it while the
+hotspot is on, subscribes to it and stays connected instead of disconnecting
+after `linger-time`. The top bar then shows GNOME's mobile signal icon and the
+network type the way Android's status bar shows it (5G+, 5G, LTE+, LTE, H+, H,
+3G, E, G). If the link drops, the extension connects again after 5 s, 15 s,
+30 s, 1, 2 and 5 minutes, then gives up until the next use. When the hotspot is
+turned off, it unsubscribes and disconnects as usual. With older versions of
+the app, the extension behaves as before.
+
 ## Development
 
 ```console
@@ -123,15 +153,18 @@ $ nix flake check -L    # also boots GNOME in a VM and drives the toggle
 ```
 
 There are two test suites, both run against `tests/mock-bluez.js`, a fake
-BlueZ that behaves like BlueZ 5.86 for one phone running EasySpot:
+BlueZ that behaves like BlueZ 5.86 for one phone running EasySpot. By default
+it simulates an app without the network characteristic, so the tests that do
+not set `EASYSPOT_MOCK_NETWORK=1` also check that older apps keep working:
 
 - **Client tests** (`tests/client.test.js`): the BlueZ client and the CLI on a
   private D-Bus session. Run them quickly with:
   `nix develop -c dbus-run-session -- gjs -m tests/client.test.js`.
 - **VM test** (`tests/gnome.nix`): a GNOME session in a NixOS VM, with the
   fake BlueZ on the system bus. It enables the extension through a dconf
-  profile, then clicks the toggle, checks pairing and the stored phone, follows
-  a change made on the phone and uses the CLI. Screenshots end up in
+  profile, then clicks the toggle, checks pairing and the stored phone, checks
+  the phone's network in the top bar, follows a change made on the phone and
+  uses the CLI. Screenshots end up in
   `result/`. It runs GNOME 50 from the flake's nixpkgs (26.05); for GNOME 51:
   `nix build .#checks.x86_64-linux.gnome --override-input nixpkgs github:NixOS/nixpkgs/nixos-26.11`.
 

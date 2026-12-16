@@ -9,7 +9,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import System from 'system';
 
-import {HotspotController, State} from '../src/lib/easyspot.js';
+import {HotspotController, State, networkLabel, parseNetworkValue} from '../src/lib/easyspot.js';
 
 const HERE = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
 const MOCK = GLib.build_filenamev([HERE, 'mock-bluez.js']);
@@ -85,6 +85,17 @@ async function mockCall(method, params = null, replyType = null) {
 
 const mockCalls = async () => (await mockCall('Calls', null, '(as)'))[0];
 const mockStatus = async () => JSON.parse((await mockCall('Status', null, '(s)'))[0]);
+
+async function waitForPhone(predicate, what, timeoutMs = 3000) {
+    const deadline = GLib.get_monotonic_time() + timeoutMs * 1000;
+    // eslint-disable-next-line no-await-in-loop
+    while (!predicate(await mockStatus())) {
+        if (GLib.get_monotonic_time() > deadline)
+            throw new Error(`timed out waiting for ${what}`);
+        // eslint-disable-next-line no-await-in-loop
+        await sleep(50);
+    }
+}
 
 async function withMock(env, test) {
     const launcher = new Gio.SubprocessLauncher({flags: Gio.SubprocessFlags.STDOUT_SILENCE});
@@ -303,7 +314,100 @@ const tests = {
             assert(phone.hotspot, 'hotspot stays on');
             assertEqual(c.state, State.ON, 'last known state kept');
             assert((await mockCalls()).includes('Device1.Disconnect'), 'Device1.Disconnect');
+            // An app without the network characteristic: nothing to show.
+            assertEqual([c.signalLevel, c.networkType], [-1, ''], 'no network');
         });
+    },
+
+    async 'shows the phone\'s network while the hotspot is on'() {
+        await withMock({PAIRED: '1', NETWORK: '1'}, async controller => {
+            const c = controller({address: IDENTITY_ADDRESS, linger: 1});
+            await c.start();
+            await c.refresh();
+            assertEqual([c.state, c.signalLevel, c.networkType], [State.OFF, -1, ''],
+                'nothing while the hotspot is off');
+            assert(!(await mockCalls()).includes('Network.ReadValue'), 'network not read');
+
+            await c.setHotspot(true);
+            assertEqual([c.signalLevel, c.networkType], [3, '5G'], 'network');
+            // Already subscribed to the hotspot state by the refresh
+            assertEqual((await mockCalls()).slice(-3), [
+                'WriteValue:1', 'Network.ReadValue', 'Network.StartNotify',
+            ], 'BlueZ calls');
+            // The link outlives the linger time to follow the network.
+            await sleep(2000);
+            assert((await mockStatus()).networkNotifying, 'link kept');
+
+            await mockCall('SetNetwork', new GLib.Variant('(yyy)', [2, 13, 1]));
+            await waitUntil(() => c.signalLevel === 2 && c.networkType === 'LTE+',
+                'change of network');
+
+            await c.setHotspot(false);
+            assertEqual([c.signalLevel, c.networkType], [-1, ''], 'cleared when off');
+            await waitForPhone(phone => !phone.connected && !phone.networkNotifying,
+                'released after the linger time');
+        });
+    },
+
+    async 'follows the network when the hotspot is switched on the phone'() {
+        await withMock({PAIRED: '1', NETWORK: '1'}, async controller => {
+            const c = controller({address: IDENTITY_ADDRESS});
+            await c.start();
+            await c.refresh();
+            await mockCall('SetHotspot', new GLib.Variant('(b)', [true]));
+            await waitUntil(() => c.state === State.ON && c.networkType === '5G', 'network shown');
+            await mockCall('SetHotspot', new GLib.Variant('(b)', [false]));
+            await waitUntil(() => c.state === State.OFF && c.signalLevel === -1, 'network hidden');
+            await waitForPhone(phone => !phone.networkNotifying, 'unsubscribed');
+            assertEqual(c.status, '', 'no status');
+        });
+    },
+
+    async 'connects again to show the network after the link dropped'() {
+        await withMock({PAIRED: '1', NETWORK: '1'}, async controller => {
+            const c = controller({address: IDENTITY_ADDRESS, linger: 1});
+            c._reconnectDelays = [200, 200];
+            await c.start();
+            await c.setHotspot(true);
+            assertEqual(c.networkType, '5G', 'network');
+            const statuses = [];
+            c.connect('notify::status', () => statuses.push(c.status));
+            await mockCall('DropLink');
+            await waitUntil(() => c.signalLevel === -1, 'network hidden while the link is down');
+            await waitUntil(() => c.signalLevel === 3, 'network back', 5000);
+            const phone = await mockStatus();
+            assert(phone.connected && phone.networkNotifying, `following again (${JSON.stringify(phone)})`);
+            assertEqual([c.status, c.busy], ['', false], 'in the background');
+        });
+    },
+
+    async 'gives up reconnecting quietly'() {
+        await withMock({PAIRED: '1', NETWORK: '1'}, async controller => {
+            const c = controller({address: IDENTITY_ADDRESS, linger: 1});
+            c._reconnectDelays = [100, 100];
+            await c.start();
+            await c.setHotspot(true);
+            await mockCall('SetOption', new GLib.Variant('(sb)', ['reachable', false]));
+            await mockCall('DropLink');
+            await sleep(2500);
+            const calls = await mockCalls();
+            const tries = calls.slice(calls.indexOf('Mock.DropLink'))
+                .filter(call => call === 'ConnectTimeout').length;
+            assertEqual(tries, 2, 'connection attempts');
+            assertEqual([c.status, c.state, c.signalLevel], ['', State.ON, -1],
+                'no error shown, last known state kept');
+        });
+    },
+
+    'network labels as on an Android phone'() {
+        const labels = [[13, 3], [20, 0], [20, 5], [13, 0], [13, 1], [15, 0], [2, 0], [3, 0],
+            [18, 0], [0, 3]].map(([type, override]) => networkLabel(type, override));
+        assertEqual(labels, ['5G', '5G', '5G+', 'LTE', 'LTE+', 'H+', 'E', '3G', '', ''], 'labels');
+        assertEqual(parseNetworkValue([1, 3, 13, 3]), {level: 3, type: 13, override: 3}, 'v1');
+        assertEqual(parseNetworkValue([2, 9, 20, 0, 7]), {level: 4, type: 20, override: 0},
+            'later version: known fields, level clamped');
+        assertEqual([parseNetworkValue([1, 3]), parseNetworkValue([0, 1, 1, 1])], [null, null],
+            'not a network value');
     },
 
     async 'works without pairing when the app does not require it'() {
@@ -383,6 +487,20 @@ const tests = {
             assertEqual([result.status, result.stderr], [0, ''], 'quiet off');
             assert(!(await mockStatus()).hotspot, 'hotspot off');
             assert(!(await mockStatus()).connected, 'link released on exit');
+        });
+    },
+
+    async 'command line: network'() {
+        await withMock({PAIRED: '1', NETWORK: '1'}, async () => {
+            const result = await cli('--device', IDENTITY_ADDRESS, '--quiet', 'network');
+            assertEqual([result.status, result.stdout, result.stderr], [0, '5G 3/4', ''], 'output');
+            assert(!(await mockStatus()).connected, 'link released on exit');
+        });
+        await withMock({PAIRED: '1'}, async () => {
+            const result = await cli('--device', IDENTITY_ADDRESS, '--quiet', 'network');
+            assertEqual([result.status, result.stderr], [1,
+                'easyspot: The phone does not report its network: update EasySpot on it'],
+            'older app');
         });
     },
 

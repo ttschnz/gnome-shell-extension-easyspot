@@ -1,0 +1,6 @@
+/* The phone's network type next to its signal in the top bar, e.g. "5G" */
+.easyspot-network-type {
+  font-size: 0.85em;
+  font-weight: bold;
+  padding-right: 2px;
+}

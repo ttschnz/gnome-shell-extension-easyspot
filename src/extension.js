@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Quick Settings toggle for the Wi-Fi hotspot of a phone running EasySpot.
+// Quick Settings toggle for the Wi-Fi hotspot of a phone running EasySpot, and
+// a top bar indicator: the phone's mobile network (type and signal, like a SIM
+// in the laptop) while the hotspot is on, or a hotspot icon when the phone's
+// app does not report its network.
 
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
+import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -13,6 +18,9 @@ import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/q
 import {HotspotController, State} from './lib/easyspot.js';
 
 const ICON_NAME = 'network-wireless-hotspot-symbolic';
+// GNOME's icons for a mobile broadband modem, by signal level 0-4
+const SIGNAL_ICON_NAMES = ['none', 'weak', 'ok', 'good', 'excellent']
+    .map(level => `network-cellular-signal-${level}-symbolic`);
 // Re-read the state when Quick Settings opens and it is older than this.
 const MAX_STATE_AGE_MS = 30 * 1000;
 
@@ -120,14 +128,41 @@ class HotspotIndicator extends SystemIndicator {
     _init(controller) {
         super._init();
 
+        this._controller = controller;
+
+        // Hotspot on, the phone's network unknown
         this._indicator = this._addIndicator();
         this._indicator.icon_name = ICON_NAME;
-        controller.bind_property_full('state', this._indicator, 'visible',
-            GObject.BindingFlags.SYNC_CREATE,
-            (binding, state) => [true, state === State.ON], null);
+
+        // Hotspot on: the phone's network type and signal, as on the phone
+        this._networkLabel = new St.Label({
+            style_class: 'easyspot-network-type',
+            y_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this.add_child(this._networkLabel);
+        this._signalIndicator = this._addIndicator();
+
+        controller.connectObject(
+            'notify::state', () => this._sync(),
+            'notify::signal-level', () => this._sync(),
+            'notify::network-type', () => this._sync(),
+            this);
+        this._sync();
 
         this.toggle = new HotspotToggle(controller);
         this.quickSettingsItems.push(this.toggle);
+    }
+
+    _sync() {
+        const c = this._controller;
+        const on = c.state === State.ON;
+        const network = on && c.signalLevel >= 0;
+        this._indicator.visible = on && !network;
+        this._signalIndicator.visible = network;
+        this._signalIndicator.icon_name = SIGNAL_ICON_NAMES[Math.max(c.signalLevel, 0)];
+        this._networkLabel.text = c.networkType;
+        this._networkLabel.visible = network && c.networkType !== '';
     }
 
     destroy() {

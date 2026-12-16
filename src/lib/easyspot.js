@@ -3,7 +3,9 @@
 // Talks to the EasySpot Android app (https://github.com/GGORG0/EasySpot) over
 // Bluetooth LE through BlueZ: finds the phone, connects, pairs when the app
 // requires an encrypted link, reads and writes the hotspot state and follows
-// its notifications. Shared by the GNOME Shell extension and the CLI.
+// its notifications. While the hotspot is on, it also follows the phone's
+// mobile network (type and signal), if the app reports it. Shared by the GNOME
+// Shell extension and the CLI.
 
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
@@ -12,6 +14,9 @@ import * as Bluez from './bluez.js';
 
 export const SERVICE_UUID = '7baad717-1551-45e1-b852-78d20c7211ec';
 export const CHARACTERISTIC_UUID = '47436878-5308-40f9-9c29-82c2cb87f595';
+// Mobile network type and signal, read and notify. Only in newer versions of
+// the app (ttschnz/EasySpot); older ones lack it, which is fine.
+export const NETWORK_CHARACTERISTIC_UUID = 'd14b185a-14ad-4470-a3b9-76b2ac5a9822';
 
 export const State = Object.freeze({
     UNKNOWN: 'unknown',
@@ -30,6 +35,56 @@ const IO_TIMEOUT_MS = 60000;
 // error first; the operation then waits for the user to accept on the phone.
 const PAIRING_HINT_DELAY_MS = 3000;
 const PAIRING_HINT = 'Accept the pairing request on your phone';
+// After the link dropped while it showed the phone's network: wait this long
+// before each try to connect again, then give up until the next operation.
+const RECONNECT_DELAYS_MS = [5000, 15000, 30000, 60000, 120000, 300000];
+// The phone follows its network only once a client subscribes, and only then
+// knows what its status bar shows (5G on top of LTE): listen this long.
+const NETWORK_SETTLE_MS = 500;
+
+// Labels of Android's network types (TelephonyManager.NETWORK_TYPE_*) and
+// override network types (TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_*), as
+// the status bar of an Android phone shows them. IWLAN (18, Wi-Fi calling) and
+// unknown (0) have none.
+const NETWORK_TYPE_LABELS = {
+    1: 'G', 2: 'E', 3: '3G', 4: '1X', 5: '3G', 6: '3G', 7: '1X', 8: 'H', 9: 'H', 10: 'H',
+    11: 'G', 12: '3G', 13: 'LTE', 14: '3G', 15: 'H+', 16: 'G', 17: '3G', 19: 'LTE+', 20: '5G',
+};
+const OVERRIDE_NETWORK_TYPE_LABELS = {1: 'LTE+', 2: 'LTE+', 3: '5G', 4: '5G', 5: '5G+'};
+
+/**
+ * @param {number} type - Android network type of the data connection
+ * @param {number} override - Android override network type
+ * @returns {string} what the phone's status bar shows, e.g. "5G"; empty
+ *   without a mobile network
+ */
+export function networkLabel(type, override = 0) {
+    if (!NETWORK_TYPE_LABELS[type])
+        return '';
+    return OVERRIDE_NETWORK_TYPE_LABELS[override] ?? NETWORK_TYPE_LABELS[type];
+}
+
+/**
+ * Parses the value of the network characteristic: format version, signal
+ * level (0-4), network type and override network type, one byte each. Later
+ * versions only append fields.
+ *
+ * @param {number[]} bytes - characteristic value
+ * @returns {{level: number, type: number, override: number}|null} null if
+ *   the value is not one
+ */
+export function parseNetworkValue(bytes) {
+    if (bytes.length < 4 || bytes[0] < 1)
+        return null;
+    return {level: Math.min(bytes[1], 4), type: bytes[2], override: bytes[3]};
+}
+
+function sleep(ms) {
+    return new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+        resolve();
+        return GLib.SOURCE_REMOVE;
+    }));
+}
 
 /** An error whose message is meant to be shown to the user as is. */
 export class UserError extends Error {
@@ -100,6 +155,14 @@ export const HotspotController = GObject.registerClass({
         // Seconds to keep the LE link after the last operation
         'linger': GObject.ParamSpec.uint('linger', null, null,
             GObject.ParamFlags.READWRITE, 0, 3600, 30),
+        // Signal of the phone's mobile network, 0 (none) to 4 (full), while the
+        // hotspot is on; -1 when unknown (the app does not report it)
+        'signal-level': GObject.ParamSpec.int('signal-level', null, null,
+            GObject.ParamFlags.READABLE, -1, 4, -1),
+        // Type of the phone's mobile network as its status bar shows it ("5G",
+        // "LTE"), while the hotspot is on; empty when unknown or no service
+        'network-type': GObject.ParamSpec.string('network-type', null, null,
+            GObject.ParamFlags.READABLE, ''),
     },
     Signals: {
         'phones-changed': {},
@@ -118,8 +181,14 @@ export const HotspotController = GObject.registerClass({
         this._devicePath = null;
         this._charPath = null;
         this._notifying = false;
+        this._networkCharPath = null;
+        this._networkNotifying = false;
         this._weConnected = false;
+        // The link stays up after the last operation to show the network
+        this._keepingLink = false;
         this._lingerId = 0;
+        this._reconnectId = 0;
+        this._reconnectDelays = RECONNECT_DELAYS_MS;
         this._phonesChangedId = 0;
         this._lastRefresh = 0;
         this._discoveryTimeout = DISCOVERY_TIMEOUT_MS;
@@ -177,6 +246,14 @@ export const HotspotController = GObject.registerClass({
         this.notify('linger');
     }
 
+    get signalLevel() {
+        return this._signalLevel ?? -1;
+    }
+
+    get networkType() {
+        return this._networkType ?? '';
+    }
+
     _set(name, value) {
         if (this[`_${name}`] === value)
             return;
@@ -191,6 +268,7 @@ export const HotspotController = GObject.registerClass({
 
     destroy() {
         this._cancelLinger();
+        this._cancelReconnect();
         if (this._phonesChangedId)
             GLib.source_remove(this._phonesChangedId);
         this._phonesChangedId = 0;
@@ -242,12 +320,32 @@ export const HotspotController = GObject.registerClass({
 
     /** Reads the hotspot state and follows its changes for a while. */
     refresh() {
+        this._cancelReconnect();
+        return this._enqueue(() => this._refresh());
+    }
+
+    async _refresh() {
+        const char = await this._ensureCharacteristic();
+        const value = await this._withPairing(() => this._read(char));
+        this._setStateFromValue(value);
+        await this._startNotify(char);
+        await this._syncNetwork();
+        this._lastRefresh = GLib.get_monotonic_time();
+    }
+
+    /**
+     * Reads the phone's mobile network once, whether the hotspot is on or
+     * not, into signal-level and network-type.
+     */
+    readNetwork() {
         return this._enqueue(async () => {
-            const char = await this._ensureCharacteristic();
-            const value = await this._withPairing(() => this._read(char));
-            this._setStateFromValue(value);
-            await this._startNotify(char);
-            this._lastRefresh = GLib.get_monotonic_time();
+            await this._ensureCharacteristic();
+            const path = this._networkCharPath;
+            if (!path)
+                throw new UserError('The phone does not report its network: update EasySpot on it');
+            this._setNetworkFromValue(await this._withPairing(() => this._read(path)));
+            await this._startNetworkNotify(path);
+            await sleep(NETWORK_SETTLE_MS);
         });
     }
 
@@ -273,6 +371,7 @@ export const HotspotController = GObject.registerClass({
      * @param {boolean} enabled - target state
      */
     setHotspot(enabled) {
+        this._cancelReconnect();
         return this._enqueue(async () => {
             const char = await this._ensureCharacteristic();
             this._set('status', enabled ? 'Turning on…' : 'Turning off…');
@@ -280,6 +379,7 @@ export const HotspotController = GObject.registerClass({
             this._setState(enabled ? State.ON : State.OFF);
             this._lastRefresh = GLib.get_monotonic_time();
             await this._startNotify(char);
+            await this._syncNetwork();
         });
     }
 
@@ -295,24 +395,40 @@ export const HotspotController = GObject.registerClass({
     /** Disconnects now instead of after the linger time. */
     release() {
         this._cancelLinger();
+        this._cancelReconnect();
         return this._enqueue(() => this._release(), {busy: false, linger: false});
     }
 
-    _enqueue(operation, {busy = true, linger = true} = {}) {
+    /**
+     * Runs an operation after the ones before it.
+     *
+     * @param {function(): Promise} operation - what to do
+     * @param {object} options - how
+     * @param {boolean} options.busy - the user waits for it: set busy, show
+     *   its errors
+     * @param {boolean} options.linger - keep the link a while after it
+     * @param {boolean} options.quiet - in the background: leave the status as
+     *   it was before, even on errors
+     * @returns {Promise} the operation's result
+     */
+    _enqueue(operation, {busy = true, linger = true, quiet = false} = {}) {
         const run = async () => {
             this._cancelLinger();
+            const status = this.status;
             if (busy)
                 this._set('busy', true);
             try {
                 await operation();
                 if (busy)
                     this._set('status', '');
+                else if (quiet)
+                    this._set('status', status);
             } catch (e) {
                 // Not busy any more when the error is shown.
                 if (busy)
                     this._set('busy', false);
                 const message = describeError(e);
-                this._set('status', message);
+                this._set('status', quiet ? status : message);
                 throw new UserError(message, e);
             } finally {
                 if (busy)
@@ -397,8 +513,17 @@ export const HotspotController = GObject.registerClass({
         if (path === null && !this._bluez.running)
             this._forgetLink(true);
 
-        if (path !== null && path === this._charPath && changed && 'Value' in changed)
+        if (path !== null && path === this._charPath && changed && 'Value' in changed) {
+            const before = this.state;
             this._setStateFromValue(changed.Value);
+            // Turned on or off on the phone: follow its network, or stop.
+            if (this.state !== before)
+                this._queueNetworkSync();
+        }
+
+        if (path !== null && path === this._networkCharPath && this._networkNotifying &&
+            changed && 'Value' in changed)
+            this._setNetworkFromValue(changed.Value);
 
         if (path !== null && path === this._devicePath) {
             const device = this._bluez.getProps(path, Bluez.DEVICE_IFACE);
@@ -426,11 +551,112 @@ export const HotspotController = GObject.registerClass({
     }
 
     _forgetLink(deviceGone) {
+        const kept = this._keepingLink;
         this._charPath = null;
         this._notifying = false;
+        this._networkCharPath = null;
+        this._networkNotifying = false;
         this._weConnected = false;
+        this._keepingLink = false;
+        this._setNetwork(null);
         if (deviceGone)
             this._devicePath = null;
+        // Lost while it showed the phone's network: get it back.
+        if (kept)
+            this._scheduleReconnect(0);
+    }
+
+    /**
+     * Tries to connect again after a lost link, in the background, until it
+     * works or the delays run out.
+     *
+     * @param {number} attempt - index into the reconnect delays
+     */
+    _scheduleReconnect(attempt) {
+        this._cancelReconnect();
+        const delay = this._reconnectDelays[attempt];
+        if (delay === undefined || this.state !== State.ON)
+            return;
+        this._reconnectId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
+            this._reconnectId = 0;
+            this._enqueue(() => this._refresh(), {busy: false, quiet: true})
+                .catch(() => this._scheduleReconnect(attempt + 1));
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _cancelReconnect() {
+        if (this._reconnectId)
+            GLib.source_remove(this._reconnectId);
+        this._reconnectId = 0;
+    }
+
+    _queueNetworkSync() {
+        if (!this._networkCharPath)
+            return;
+        this._enqueue(() => this._syncNetwork(), {busy: false, quiet: true}).catch(() => {});
+    }
+
+    /**
+     * Follows the phone's network while the hotspot is on, if the app reports
+     * it; stops following it otherwise. Never fails: the hotspot works
+     * without it.
+     */
+    async _syncNetwork() {
+        const path = this._networkCharPath;
+        if (!path || !this._bluez.getProps(path, Bluez.GATT_CHARACTERISTIC_IFACE)) {
+            this._setNetwork(null);
+            return;
+        }
+        if (this.state !== State.ON) {
+            await this._stopNetworkNotify();
+            return;
+        }
+        if (this._networkNotifying)
+            return;
+        try {
+            this._setNetworkFromValue(await this._withPairing(() => this._read(path)));
+            await this._startNetworkNotify(path);
+        } catch (e) {
+            console.warn(`EasySpot: cannot follow the phone's network: ${e.message}`);
+        }
+    }
+
+    async _startNetworkNotify(path) {
+        if (this._networkNotifying)
+            return;
+        try {
+            await this._bluez.call(path, Bluez.GATT_CHARACTERISTIC_IFACE, 'StartNotify');
+            this._networkNotifying = true;
+        } catch (e) {
+            this._networkNotifying = e.dbusName === 'org.bluez.Error.InProgress';
+        }
+    }
+
+    async _stopNetworkNotify() {
+        this._setNetwork(null);
+        if (this._networkNotifying && this._networkCharPath) {
+            await this._bluez.call(this._networkCharPath, Bluez.GATT_CHARACTERISTIC_IFACE,
+                'StopNotify').catch(() => {});
+        }
+        this._networkNotifying = false;
+    }
+
+    _setNetwork(info) {
+        const level = info ? info.level : -1;
+        const type = info ? networkLabel(info.type, info.override) : '';
+        if (this.signalLevel !== level) {
+            this._signalLevel = level;
+            this.notify('signal-level');
+        }
+        if (this.networkType !== type) {
+            this._networkType = type;
+            this.notify('network-type');
+        }
+    }
+
+    _setNetworkFromValue(value) {
+        this._setNetwork(parseNetworkValue(Array.from(value ?? [])));
     }
 
     _queuePhonesChanged() {
@@ -526,10 +752,10 @@ export const HotspotController = GObject.registerClass({
         }
     }
 
-    _findCharacteristic(devicePath) {
+    _findCharacteristic(devicePath, uuid = CHARACTERISTIC_UUID) {
         return this._bluez.getObjects(Bluez.GATT_CHARACTERISTIC_IFACE)
             .find(({path, props}) => path.startsWith(`${devicePath}/`) &&
-                props.UUID?.toLowerCase() === CHARACTERISTIC_UUID)?.path ?? null;
+                props.UUID?.toLowerCase() === uuid)?.path ?? null;
     }
 
     async _ensureCharacteristic() {
@@ -576,6 +802,8 @@ export const HotspotController = GObject.registerClass({
         } catch {
             throw new UserError('EasySpot is not running on the phone');
         }
+        // All of the service's characteristics appear together.
+        this._networkCharPath = this._findCharacteristic(phone.path, NETWORK_CHARACTERISTIC_UUID);
         return this._charPath;
     }
 
@@ -669,7 +897,12 @@ export const HotspotController = GObject.registerClass({
 
     _scheduleLinger() {
         this._cancelLinger();
+        this._keepingLink = false;
         if (!this._weConnected && !this._notifying)
+            return;
+        // Keep the link while it shows the phone's network.
+        this._keepingLink = this._networkNotifying && this.state === State.ON;
+        if (this._keepingLink)
             return;
         this._lingerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
             Math.max(1, this.linger) * 1000, () => {
@@ -686,27 +919,32 @@ export const HotspotController = GObject.registerClass({
     }
 
     async _release() {
+        this._keepingLink = false;
         const devicePath = this._devicePath;
+        // Decided before the first await: destroy() does not wait for this
+        // and forgets BlueZ's objects right away.
+        let disconnectIface = null;
+        if (devicePath && this._weConnected) {
+            const le = this._bluez.getProps(devicePath, Bluez.LE_BEARER_IFACE);
+            const bredr = this._bluez.getProps(devicePath, Bluez.BREDR_BEARER_IFACE);
+            if (le)
+                disconnectIface = Bluez.LE_BEARER_IFACE;
+            // Without Bearer.LE1, Device1.Disconnect drops every link to the
+            // phone, so only use it when no BR/EDR link exists.
+            else if (!bredr?.Connected)
+                disconnectIface = Bluez.DEVICE_IFACE;
+        }
+
+        await this._stopNetworkNotify();
         if (this._charPath && this._notifying) {
             await this._bluez.call(this._charPath, Bluez.GATT_CHARACTERISTIC_IFACE,
                 'StopNotify').catch(() => {});
         }
         this._notifying = false;
-
-        if (devicePath && this._weConnected) {
-            const le = this._bluez.getProps(devicePath, Bluez.LE_BEARER_IFACE);
-            const bredr = this._bluez.getProps(devicePath, Bluez.BREDR_BEARER_IFACE);
-            if (le) {
-                await this._bluez.call(devicePath, Bluez.LE_BEARER_IFACE, 'Disconnect')
-                    .catch(() => {});
-            } else if (!bredr?.Connected) {
-                // Without Bearer.LE1, Device1.Disconnect drops every link to
-                // the phone, so only use it when no BR/EDR link exists.
-                await this._bluez.call(devicePath, Bluez.DEVICE_IFACE, 'Disconnect')
-                    .catch(() => {});
-            }
-        }
+        if (disconnectIface)
+            await this._bluez.call(devicePath, disconnectIface, 'Disconnect').catch(() => {});
         this._weConnected = false;
         this._charPath = null;
+        this._networkCharPath = null;
     }
 });

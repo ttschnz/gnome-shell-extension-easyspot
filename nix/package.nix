@@ -9,7 +9,7 @@
 
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "gnome-shell-extension-easyspot";
-  version = "0.1.0";
+  version = "0.2.0";
 
   src = lib.fileset.toSource {
     root = ../.;
@@ -65,7 +65,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
   };
 
   meta = {
-    description = "Turn your phone's hotspot on and off from GNOME Quick Settings, via the EasySpot app";
+    description = "Turn your phone's hotspot on and off from GNOME Quick Settings and show its mobile network, via the EasySpot app";
     homepage = "https://github.com/ttschnz/gnome-shell-extension-easyspot";
     license = lib.licenses.gpl3Plus;
     platforms = lib.platforms.linux;

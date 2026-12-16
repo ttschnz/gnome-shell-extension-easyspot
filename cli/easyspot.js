@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Command-line client: `easyspot on|off|toggle|status|scan`. Uses the same
+// Command-line client: `easyspot on|off|toggle|status|network|scan`. Uses the same
 // code as the GNOME Shell extension, and the extension's choice of phone when
 // its settings schema is installed next to it.
 
@@ -20,6 +20,7 @@ Commands:
   off      turn the hotspot off
   toggle   switch the hotspot
   status   print "on" or "off"
+  network  print the phone's mobile network type and signal, e.g. "5G 3/4"
   scan     list nearby phones running EasySpot
 
 Options:
@@ -103,6 +104,10 @@ async function run(args) {
             await controller.refresh();
             print(controller.state);
             break;
+        case 'network':
+            await controller.readNetwork();
+            print(`${controller.networkType || 'No service'} ${controller.signalLevel}/4`);
+            break;
         case 'scan':
             await controller.scan();
             for (const phone of controller.phones) {
@@ -131,7 +136,8 @@ async function run(args) {
 
 const args = parseArgs(System.programArgs);
 let exitCode = 0;
-if (!args || !args.command || !['on', 'off', 'toggle', 'status', 'scan', 'help'].includes(args.command)) {
+const COMMANDS = ['on', 'off', 'toggle', 'status', 'network', 'scan', 'help'];
+if (!args || !args.command || !COMMANDS.includes(args.command)) {
     printerr(USAGE);
     exitCode = 2;
 } else if (args.command === 'help') {

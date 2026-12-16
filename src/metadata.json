@@ -1,12 +1,12 @@
 {
   "uuid": "easyspot@ttschnz.github.io",
   "name": "EasySpot",
-  "description": "Turn your Android phone's Wi-Fi hotspot on and off from Quick Settings. Talks over Bluetooth LE to the EasySpot app on the phone.",
+  "description": "Turn your Android phone's Wi-Fi hotspot on and off from Quick Settings, and see the phone's mobile network in the top bar while it is on. Talks over Bluetooth LE to the EasySpot app on the phone.",
   "shell-version": [
     "50",
     "51"
   ],
   "url": "https://github.com/ttschnz/gnome-shell-extension-easyspot",
   "settings-schema": "org.gnome.shell.extensions.easyspot",
-  "version-name": "0.1.0"
+  "version-name": "0.2.0"
 }
