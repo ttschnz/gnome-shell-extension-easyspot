@@ -39,8 +39,8 @@ const SETTLE_TIMEOUT_MS = 20000;
 // An older app advertises over LE every second: not seen this long, it is not
 // running.
 const ADVERTISING_TIMEOUT_MS = 6000;
-// After suspend, the adapter is gone for a few seconds.
-const ADAPTER_TIMEOUT_MS = 8000;
+// How long to wait for an adapter, or BlueZ, that restarts
+const ADAPTER_TIMEOUT_MS = 6000;
 
 const DISCOVERY_TIMEOUT_MS = 15000;
 const CONNECT_TIMEOUT_MS = 20000;
@@ -595,9 +595,10 @@ export const HotspotController = GObject.registerClass({
 
     async _checkAdapter() {
         // Off since a moment ago: it may be restarting, as many adapters do
-        // after suspend.
-        if (!this.available && this._adapterLostAt !== null &&
-            GLib.get_monotonic_time() - this._adapterLostAt < this._adapterTimeout * 1000) {
+        // after suspend. So may BlueZ, after a crash.
+        const justLost = this._adapterLostAt !== null &&
+            GLib.get_monotonic_time() - this._adapterLostAt < this._adapterTimeout * 1000;
+        if (!this._bluez.running || (!this.available && justLost)) {
             await this._bluez.waitFor(() => this._bluez.getObjects(Bluez.ADAPTER_IFACE)
                 .some(a => a.props.Powered), this._adapterTimeout).catch(() => {});
             this._syncAdapter();

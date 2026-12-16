@@ -797,6 +797,18 @@ const tests = {
         });
     },
 
+    async 'waits for BlueZ when it restarts'() {
+        const c = new HotspotController({connection: bus});
+        await c.start();
+        try {
+            const done = c.scan(10);
+            await sleep(300);
+            await withMock({}, () => done);
+        } finally {
+            c.destroy();
+        }
+    },
+
     async 'classic: without the helper it uses LE'() {
         await withMock({CLASSIC: '1', LE_BEARER: '1'}, async controller => {
             for (const linkCommand of [['/nonexistent/python3'], ['false']]) {
