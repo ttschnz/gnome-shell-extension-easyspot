@@ -47,6 +47,7 @@
             pkgs.gjs
             pkgs.dbus
             pkgs.glib
+            pkgs.python3
           ];
         };
       });

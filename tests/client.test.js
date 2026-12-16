@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Integration tests of the BlueZ client and the CLI against tests/mock-bluez.js
-// on the session bus. Run inside a private bus:
+// Integration tests of the extension's library and the CLI against
+// tests/mock-bluez.js on the session bus, and for classic Bluetooth against a
+// simulated phone (FakePhone). Run inside a private bus:
 //
 //   dbus-run-session -- gjs -m tests/client.test.js
 
@@ -10,15 +11,130 @@ import GLib from 'gi://GLib';
 import System from 'system';
 
 import {HotspotController, State, networkLabel, parseNetworkValue} from '../src/lib/easyspot.js';
+import {ControllerService} from '../src/lib/service.js';
 
 const HERE = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
 const MOCK = GLib.build_filenamev([HERE, 'mock-bluez.js']);
 const CLI = GLib.build_filenamev([HERE, '..', 'cli', 'easyspot.js']);
 const IDENTITY_ADDRESS = 'AA:BB:CC:DD:EE:01';
 
+/**
+ * The classic Bluetooth side of a phone running EasySpot, behind
+ * tests/fake_link.py. Without a mode it has an older app: only LE.
+ */
+class FakePhone {
+    constructor() {
+        this.hotspot = 'off';
+        this.problem = null;
+        this.network = {level: 3, type: 13, override: 3};
+        // How it handles requests: 'ok', 'fail', 'silent', or 'drop' (the link
+        // is lost, once)
+        this.behavior = 'ok';
+        this.connections = new Set();
+        this.accepted = 0;
+        this._directory = GLib.dir_make_tmp('easyspot-XXXXXX');
+        this.linkCommand = ['python3', '-B', GLib.build_filenamev([HERE, 'fake_link.py']),
+            this._directory];
+        this.setMode('no-service');
+        this._service = new Gio.SocketService();
+        this._service.add_address(
+            Gio.UnixSocketAddress.new(GLib.build_filenamev([this._directory, 'phone'])),
+            Gio.SocketType.STREAM, Gio.SocketProtocol.DEFAULT, null);
+        this._service.connect('incoming', (service, connection) => {
+            this._serve(connection).catch(() => {}).finally(() => {
+                this.connections.delete(connection);
+            });
+            return true;
+        });
+        this._service.start();
+    }
+
+    /** What a connection attempt gets: 'ok' or an error of link.py. */
+    setMode(mode) {
+        GLib.file_set_contents(GLib.build_filenamev([this._directory, 'mode']), mode);
+    }
+
+    /** Connection attempts since the last call, as "address adapter mode". */
+    takeTries() {
+        const path = GLib.build_filenamev([this._directory, 'tries']);
+        if (!GLib.file_test(path, GLib.FileTest.EXISTS))
+            return [];
+        const text = new TextDecoder().decode(GLib.file_get_contents(path)[1]);
+        GLib.unlink(path);
+        return text.trim().split('\n');
+    }
+
+    set(values) {
+        Object.assign(this, values);
+        for (const connection of this.connections)
+            this._sendState(connection);
+    }
+
+    drop() {
+        for (const connection of this.connections)
+            connection.close(null);
+        this.connections.clear();
+    }
+
+    destroy() {
+        this.drop();
+        this._service.stop();
+        this._service.close();
+        for (const name of ['mode', 'tries', 'phone'])
+            GLib.unlink(GLib.build_filenamev([this._directory, name]));
+        GLib.rmdir(this._directory);
+    }
+
+    _send(connection, message) {
+        connection.get_output_stream().write_all(`${JSON.stringify(message)}\n`, null);
+    }
+
+    _sendState(connection) {
+        this._send(connection, {
+            type: 'state', protocol: 1, hotspot: this.problem ? 'unknown' : this.hotspot,
+            problem: this.problem, network: this.network,
+        });
+    }
+
+    async _serve(connection) {
+        this.accepted++;
+        this.connections.add(connection);
+        this._send(connection, {type: 'from-a-later-version'});
+        this._sendState(connection);
+        const input = new Gio.DataInputStream({base_stream: connection.get_input_stream()});
+        for (;;) {
+            // eslint-disable-next-line no-await-in-loop
+            const [line] = await input.read_line_async(GLib.PRIORITY_DEFAULT, null);
+            if (line === null)
+                return;
+            const {id, hotspot} = JSON.parse(new TextDecoder().decode(line));
+            if (this.behavior === 'drop') {
+                this.behavior = 'ok';
+                this.drop();
+                return;
+            }
+            if (this.behavior === 'silent')
+                continue;
+            if (this.problem || this.behavior === 'fail') {
+                this._send(connection,
+                    {type: 'result', id, ok: false, error: this.problem ?? 'hotspot-failed'});
+                continue;
+            }
+            this.set({hotspot: hotspot ? 'turning-on' : 'turning-off'});
+            // eslint-disable-next-line no-await-in-loop
+            await sleep(50);
+            this.set({hotspot: hotspot ? 'on' : 'off'});
+            this._send(connection, {type: 'result', id, ok: true});
+        }
+    }
+}
+
+let fakePhone = null;
+
 Gio._promisify(Gio.DBusConnection.prototype, 'call');
 Gio._promisify(Gio.Subprocess.prototype, 'wait_async');
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
+Gio._promisify(Gio.DataInputStream.prototype, 'read_line_async');
 
 const bus = Gio.DBus.session;
 
@@ -105,10 +221,16 @@ async function withMock(env, test) {
     const appeared = waitForName(true);
     const mock = launcher.spawnv(['gjs', '-m', MOCK]);
     await appeared;
+    fakePhone = new FakePhone();
     const controllers = [];
     const controller = (props = {}) => {
-        const c = new HotspotController({connection: bus, linger: 30, ...props});
+        const c = new HotspotController({
+            connection: bus, linger: 30, linkCommand: fakePhone.linkCommand, ...props,
+        });
         c._discoveryTimeout = 1500;
+        c._classicTimeout = 1000;
+        c._advertisingTimeout = 500;
+        c._adapterTimeout = 1000;
         c._pairingHintDelay = 300;
         controllers.push(c);
         return c;
@@ -117,6 +239,8 @@ async function withMock(env, test) {
         await test(controller);
     } finally {
         controllers.forEach(c => c.destroy());
+        fakePhone.destroy();
+        fakePhone = null;
         const vanished = waitForName(false);
         mock.force_exit();
         await mock.wait_async(null);
@@ -124,11 +248,35 @@ async function withMock(env, test) {
     }
 }
 
+/** A phone paired over classic Bluetooth, with an app that serves it there. */
+function withClassicPhone(test) {
+    return withMock({CLASSIC: '1', LE_BEARER: '1'}, controller => {
+        fakePhone.setMode('ok');
+        return test(fakePhone, controller);
+    });
+}
+
+async function waitForOwner(name) {
+    for (let i = 0; i < 100; i++) {
+        // eslint-disable-next-line no-await-in-loop
+        const reply = await bus.call('org.freedesktop.DBus', '/org/freedesktop/DBus',
+            'org.freedesktop.DBus', 'NameHasOwner', new GLib.Variant('(s)', [name]),
+            null, Gio.DBusCallFlags.NONE, -1, null);
+        if (reply.deepUnpack()[0])
+            return;
+        // eslint-disable-next-line no-await-in-loop
+        await sleep(20);
+    }
+    throw new Error(`nobody owns ${name}`);
+}
+
 async function cli(...args) {
     const launcher = new Gio.SubprocessLauncher({
         flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
     });
     launcher.setenv('EASYSPOT_BUS', 'session', true);
+    if (fakePhone)
+        launcher.setenv('EASYSPOT_LINK_COMMAND', JSON.stringify(fakePhone.linkCommand), true);
     const proc = launcher.spawnv(['gjs', '-m', CLI, ...args]);
     const [stdout, stderr] = await proc.communicate_utf8_async(null, null);
     return {status: proc.get_exit_status(), stdout: stdout.trim(), stderr: stderr.trim()};
@@ -220,7 +368,7 @@ const tests = {
             // remembered phone, while BlueZ has no LE keys for it.
             const c = controller({address: IDENTITY_ADDRESS});
             await c.start();
-            assertEqual(c.phones, [], 'the classic-only entry is not offered');
+            assertEqual(c.phones.length, 1, 'phones');
 
             await c.setHotspot(true);
             assertEqual(c.state, State.ON, 'state');
@@ -247,8 +395,8 @@ const tests = {
             assert(phone.hotspot && phone.paired && phone.classic && phone.classicObject,
                 `paired over LE, classic entry left as is (${JSON.stringify(phone)})`);
             // Both entries now have the identity address and an LE bearer.
-            assertEqual(c.phones.map(p => [p.path, p.paired]), [[phone.path, true]],
-                'listed once, as the paired LE entry');
+            assertEqual(c.phones.map(p => [p.address, p.paired]), [[IDENTITY_ADDRESS, true]],
+                'listed once');
 
             // Only the LE link drops; Device1.Connected stays true for the
             // classic one, so the next operation has to reconnect over LE.
@@ -258,8 +406,9 @@ const tests = {
             await c.refresh();
             assertEqual(c.state, State.ON, 'state after refresh');
             assertEqual((await mockCalls()).slice(-9), [
-                'StopNotify',
-                'LE1.Disconnect',
+                // Saw it advertise: an older app
+                'StopDiscovery',
+                'SetDiscoveryFilter:',
                 'SetDiscoveryFilter:Transport,UUIDs',
                 'StartDiscovery',
                 'LE1.Connect',
@@ -394,8 +543,8 @@ const tests = {
             const tries = calls.slice(calls.indexOf('Mock.DropLink'))
                 .filter(call => call === 'ConnectTimeout').length;
             assertEqual(tries, 2, 'connection attempts');
-            assertEqual([c.status, c.state, c.signalLevel], ['', State.ON, -1],
-                'no error shown, last known state kept');
+            assertEqual([c.status, c.state, c.signalLevel], ['', State.UNKNOWN, -1],
+                'no error shown, state unknown');
         });
     },
 
@@ -501,6 +650,186 @@ const tests = {
             assertEqual([result.status, result.stderr], [1,
                 'easyspot: The phone does not report its network: update EasySpot on it'],
             'older app');
+        });
+    },
+
+    async 'classic: turns the hotspot on and off without using LE'() {
+        await withClassicPhone(async (phone, controller) => {
+            const c = controller();
+            await c.start();
+            assertEqual(c.phones.map(p => [p.address, p.name, p.paired]),
+                [[IDENTITY_ADDRESS, 'Pixel 6a', true]], 'offered phones');
+            await c.setHotspot(true);
+            assertEqual([c.state, c.status, c.phone, c.address],
+                [State.ON, '', 'Pixel 6a', IDENTITY_ADDRESS], 'after turning on');
+            assertEqual([phone.hotspot, c.networkType, c.signalLevel], ['on', '5G', 3], 'phone');
+            await c.setHotspot(false);
+            assertEqual([c.state, phone.hotspot], [State.OFF, 'off'], 'after turning off');
+            assertEqual(phone.accepted, 1, 'connections');
+            assertEqual(phone.takeTries(), [`${IDENTITY_ADDRESS} 00:1A:7D:DA:71:13 ok`], 'tries');
+            assertEqual(await mockCalls(), [], 'nothing asked of BlueZ');
+        });
+    },
+
+    async 'classic: says what is wrong on the phone'() {
+        await withClassicPhone(async (phone, controller) => {
+            const c = controller();
+            await c.start();
+            phone.problem = 'shizuku-not-running';
+            await assertRejects(c.refresh(), 'Shizuku is not running on the phone');
+            await assertRejects(c.setHotspot(true), 'Shizuku is not running on the phone');
+            assertEqual(c.state, State.UNKNOWN, 'state');
+            phone.set({problem: null});
+            phone.behavior = 'fail';
+            await assertRejects(c.setHotspot(true), 'The phone could not switch its hotspot');
+            assertEqual(c.state, State.OFF, 'state after a failure');
+            phone.behavior = 'ok';
+            await c.setHotspot(true);
+            assertEqual(c.state, State.ON, 'works once it is fixed');
+        });
+    },
+
+    async 'classic: says why there is no link'() {
+        await withClassicPhone(async (phone, controller) => {
+            const c = controller();
+            await c.start();
+            await c.setHotspot(true);
+            await c.release();
+            await mockCall('SetOption', new GLib.Variant('(sb)', ['reachable', false]));
+            for (const [mode, message] of [
+                ['unreachable', 'Phone not reachable'],
+                ['not-paired',
+                    'Phone refused access: remove it in Bluetooth settings and pair it again'],
+                ['no-service', 'EasySpot is not running on the phone'],
+                ['busy', 'Another program is using the phone'],
+            ]) {
+                phone.setMode(mode);
+                // eslint-disable-next-line no-await-in-loop
+                await assertRejects(c.refresh(), message);
+                assertEqual([c.state, c.status, c.busy], [State.UNKNOWN, message, false], mode);
+            }
+            phone.setMode('ok');
+            await c.refresh();
+            assertEqual(c.state, State.ON, 'works again');
+        });
+    },
+
+    async 'classic: follows the phone, and lets go of it when idle'() {
+        await withClassicPhone(async (phone, controller) => {
+            const c = controller({linger: 1});
+            await c.start();
+            await c.refresh();
+            phone.set({hotspot: 'on'});
+            await waitUntil(() => c.state === State.ON, 'hotspot turned on at the phone');
+            phone.set({network: {level: 1, type: 13, override: 0}});
+            await waitUntil(() => c.networkType === 'LTE' && c.signalLevel === 1, 'network');
+            await sleep(1500);
+            assertEqual(phone.connections.size, 1, 'kept while the hotspot is on');
+            phone.set({hotspot: 'off'});
+            await waitUntil(() => c.state === State.OFF, 'hotspot turned off at the phone');
+            // Signal changes must not keep it open
+            for (let i = 0; i < 8; i++) {
+                phone.set({network: {level: i % 4, type: 13, override: 0}});
+                // eslint-disable-next-line no-await-in-loop
+                await sleep(200);
+            }
+            assertEqual(phone.connections.size, 0, 'closed after the linger time');
+            assertEqual([c.state, c.signalLevel], [State.OFF, -1], 'state afterwards');
+        });
+    },
+
+    async 'classic: a link lost during a request is replaced'() {
+        await withClassicPhone(async (phone, controller) => {
+            const c = controller();
+            await c.start();
+            await c.refresh();
+            phone.behavior = 'drop';
+            await c.setHotspot(true);
+            assertEqual([c.state, phone.hotspot, phone.accepted], [State.ON, 'on', 2], 'result');
+        });
+    },
+
+    async 'classic: connects again while the hotspot is on'() {
+        await withClassicPhone(async (phone, controller) => {
+            const c = controller();
+            c._reconnectDelays = [200, 200, 200];
+            await c.start();
+            await c.setHotspot(true);
+            phone.setMode('unreachable');
+            c._classicTimeout = 100;
+            phone.drop();
+            await waitUntil(() => c.signalLevel === -1, 'lost link');
+            await sleep(500);
+            assertEqual([c.state, c.status], [State.ON, ''], 'meanwhile');
+            phone.setMode('ok');
+            await waitUntil(() => c.signalLevel === 3, 'new link');
+            assertEqual(c.state, State.ON, 'state');
+        });
+    },
+
+    async 'classic: an adapter that restarts after suspend'() {
+        await withClassicPhone(async (phone, controller) => {
+            const c = controller();
+            await c.start();
+            c._adapterLostAt = GLib.get_monotonic_time();
+            await mockCall('SetOption', new GLib.Variant('(sb)', ['powered', false]));
+            await waitUntil(() => !c.available, 'adapter off');
+            const done = c.refresh();
+            await sleep(300);
+            await mockCall('SetOption', new GLib.Variant('(sb)', ['powered', true]));
+            await done;
+            assertEqual(c.state, State.OFF, 'state');
+        });
+    },
+
+    async 'classic: without the helper it uses LE'() {
+        await withMock({CLASSIC: '1', LE_BEARER: '1'}, async controller => {
+            for (const linkCommand of [['/nonexistent/python3'], ['false']]) {
+                const c = controller({address: IDENTITY_ADDRESS, linkCommand});
+                // eslint-disable-next-line no-await-in-loop
+                await c.start();
+                // eslint-disable-next-line no-await-in-loop
+                await c.refresh();
+                assertEqual(c.state, State.OFF, 'state');
+                // eslint-disable-next-line no-await-in-loop
+                await c.release();
+            }
+        });
+    },
+
+    async 'command line: goes through the extension when it runs'() {
+        await withClassicPhone(async (phone, controller) => {
+            const c = controller();
+            await c.start();
+            const service = new ControllerService(c, bus);
+            try {
+                await waitForOwner('io.github.ttschnz.EasySpot');
+                await c.setHotspot(true);
+                let result = await cli('status');
+                assertEqual([result.status, result.stdout], [0, 'on'], 'status');
+                result = await cli('network');
+                assertEqual([result.status, result.stdout], [0, '5G 3/4'], 'network');
+                result = await cli('off');
+                assertEqual([result.status, result.stdout, result.stderr],
+                    [0, 'Hotspot of Pixel 6a is off', 'Turning off…'], 'off');
+                assertEqual([phone.accepted, c.state], [1, State.OFF], 'same link');
+                phone.behavior = 'fail';
+                result = await cli('--quiet', 'on');
+                assertEqual([result.status, result.stderr],
+                    [1, 'easyspot: The phone could not switch its hotspot'], 'error');
+            } finally {
+                service.destroy();
+            }
+        });
+    },
+
+    async 'command line: several at once, over classic Bluetooth'() {
+        await withClassicPhone(async phone => {
+            const results = await Promise.all(['on', 'status', 'network'].map(
+                command => cli('--quiet', command)));
+            assertEqual(results.map(r => [r.status, r.stderr]), [[0, ''], [0, ''], [0, '']],
+                'results');
+            assertEqual(phone.hotspot, 'on', 'hotspot');
         });
     },
 

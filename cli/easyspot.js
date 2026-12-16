@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Command-line client: `easyspot on|off|toggle|status|network|scan`. Uses the same
-// code as the GNOME Shell extension, and the extension's choice of phone when
-// its settings schema is installed next to it.
+// Command-line client: `easyspot on|off|toggle|status|network|scan`. Asks the
+// GNOME Shell extension to do it if that is running, as the phone takes one link
+// per computer. Otherwise it uses the same code, and the extension's choice of
+// phone when its settings schema is installed next to it.
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import System from 'system';
 
 import {HotspotController, State} from '../src/lib/easyspot.js';
+import {RemoteController} from '../src/lib/service.js';
 
 const USAGE = `Usage: easyspot [--device ADDRESS] COMMAND
 
 Controls the Wi-Fi hotspot of an Android phone running EasySpot over
-Bluetooth LE.
+Bluetooth.
 
 Commands:
   on       turn the hotspot on
@@ -21,7 +23,7 @@ Commands:
   toggle   switch the hotspot
   status   print "on" or "off"
   network  print the phone's mobile network type and signal, e.g. "5G 3/4"
-  scan     list nearby phones running EasySpot
+  scan     list paired phones, and nearby ones running EasySpot
 
 Options:
   -d, --device ADDRESS  phone to use (default: the one chosen in the
@@ -29,7 +31,8 @@ Options:
   -q, --quiet           do not print progress
   -h, --help            show this help
 
-On first use the phone asks to pair with this computer: accept it.`;
+Pair the phone in Bluetooth settings first. If it is not paired, the phone
+asks to pair with this computer on first use: accept it.`;
 
 const SCHEMA_ID = 'org.gnome.shell.extensions.easyspot';
 
@@ -70,24 +73,37 @@ function parseArgs(argv) {
     return args;
 }
 
-async function run(args) {
-    const settings = loadSettings();
+function createController(args, settings) {
+    const onStatus = text => {
+        if (!args.quiet)
+            printerr(text);
+    };
+    const address = settings?.get_string('device-address') ?? '';
+    if (args.command !== 'scan' &&
+        (!args.device || args.device.toUpperCase() === address) &&
+        RemoteController.available(Gio.DBus.session))
+        return new RemoteController(Gio.DBus.session, onStatus);
+
     const bus = GLib.getenv('EASYSPOT_BUS') === 'session' ? Gio.DBus.session : Gio.DBus.system;
+    const linkCommand = GLib.getenv('EASYSPOT_LINK_COMMAND'); // for the tests
     const controller = new HotspotController({
         connection: bus,
-        address: args.device ?? settings?.get_string('device-address') ?? '',
+        address: args.device ?? address,
         linger: 1,
+        ...linkCommand && {linkCommand: JSON.parse(linkCommand)},
     });
+    controller.connect('notify::status', () => {
+        if (controller.busy && controller.status)
+            onStatus(controller.status);
+    });
+    return controller;
+}
 
-    if (!args.quiet) {
-        controller.connect('notify::status', () => {
-            if (controller.busy && controller.status)
-                printerr(controller.status);
-        });
-    }
-
-    await controller.start();
+async function run(args) {
+    const settings = loadSettings();
+    const controller = createController(args, settings);
     try {
+        await controller.start?.();
         switch (args.command) {
         case 'on':
         case 'off':
@@ -117,7 +133,7 @@ async function run(args) {
                 print(`${phone.address}  ${phone.name}  (${flags.join(', ')})`);
             }
             if (controller.phones.length === 0) {
-                printerr('No phone with EasySpot found');
+                printerr('No phone found');
                 return 1;
             }
             break;

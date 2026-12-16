@@ -16,6 +16,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
 import {HotspotController, State} from './lib/easyspot.js';
+import {ControllerService} from './lib/service.js';
 
 const ICON_NAME = 'network-wireless-hotspot-symbolic';
 // GNOME's icons for a mobile broadband modem, by signal level 0-4
@@ -69,7 +70,9 @@ class HotspotToggle extends QuickMenuToggle {
     }
 
     _toggle() {
-        if (this._controller.busy)
+        // Not while busy otherwise: opening Quick Settings reads the state, and
+        // a click meanwhile comes next.
+        if (this._pending !== null)
             return;
         const enable = this._controller.state !== State.ON;
         this._pending = enable;
@@ -184,6 +187,7 @@ export default class EasySpotExtension extends Extension {
         this._settings.bind('linger-time', this.controller, 'linger',
             Gio.SettingsBindFlags.GET);
         this.controller.start().catch(e => console.error(`EasySpot: ${e.message}`));
+        this._service = new ControllerService(this.controller);
 
         this.indicator = new HotspotIndicator(this.controller);
         const quickSettings = Main.panel.statusArea.quickSettings;
@@ -198,6 +202,8 @@ export default class EasySpotExtension extends Extension {
         Main.panel.statusArea.quickSettings.menu.disconnectObject(this);
         this.indicator.destroy();
         this.indicator = null;
+        this._service.destroy();
+        this._service = null;
         Gio.Settings.unbind(this.controller, 'address');
         Gio.Settings.unbind(this.controller, 'linger');
         this.controller.destroy();

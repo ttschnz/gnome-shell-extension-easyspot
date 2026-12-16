@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Talks to the EasySpot Android app (https://github.com/GGORG0/EasySpot) over
-// Bluetooth LE through BlueZ: finds the phone, connects, pairs when the app
-// requires an encrypted link, reads and writes the hotspot state and follows
-// its notifications. While the hotspot is on, it also follows the phone's
-// mobile network (type and signal), if the app reports it. Shared by the GNOME
-// Shell extension and the CLI.
+// Talks to the EasySpot Android app: turns the hotspot on and off, and follows
+// its state and, while it is on, the phone's mobile network (type and signal).
+// Shared by the GNOME Shell extension and the CLI.
+//
+// A phone paired over classic Bluetooth is reached that way (classic.js),
+// which takes about a second. Bluetooth LE through BlueZ is for the rest: an
+// app without the classic service (https://github.com/GGORG0/EasySpot), and a
+// phone that is not paired yet or only over LE. There it finds the phone,
+// connects, pairs when the app requires an encrypted link, reads and writes
+// the hotspot state and follows its notifications.
 
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 
 import * as Bluez from './bluez.js';
+import {ClassicLink, LINK_COMMAND, LinkError} from './classic.js';
 
 export const SERVICE_UUID = '7baad717-1551-45e1-b852-78d20c7211ec';
 export const CHARACTERISTIC_UUID = '47436878-5308-40f9-9c29-82c2cb87f595';
@@ -23,6 +28,19 @@ export const State = Object.freeze({
     OFF: 'off',
     ON: 'on',
 });
+
+// Classic Bluetooth: how long to try to reach the phone. One try takes 5 s when
+// it is out of range.
+const CLASSIC_TIMEOUT_MS = 16000;
+// The same when there are several paired phones to try
+const CLASSIC_TIMEOUT_EACH_MS = 7000;
+// How long the hotspot may take to turn on or off when we only watch
+const SETTLE_TIMEOUT_MS = 20000;
+// An older app advertises over LE every second: not seen this long, it is not
+// running.
+const ADVERTISING_TIMEOUT_MS = 6000;
+// After suspend, the adapter is gone for a few seconds.
+const ADAPTER_TIMEOUT_MS = 8000;
 
 const DISCOVERY_TIMEOUT_MS = 15000;
 const CONNECT_TIMEOUT_MS = 20000;
@@ -95,6 +113,20 @@ export class UserError extends Error {
     }
 }
 
+// What went wrong, by the code of a LinkError or of the phone's answer
+const ERROR_TEXTS = {
+    'adapter': 'Bluetooth is off',
+    'unreachable': 'Phone not reachable',
+    'no-service': 'EasySpot is not running on the phone',
+    'not-paired': 'Phone refused access: remove it in Bluetooth settings and pair it again',
+    'busy': 'Another program is using the phone',
+    'lost': 'Lost the connection to the phone',
+    'timeout': 'Phone not responding',
+    'shizuku-not-running': 'Shizuku is not running on the phone',
+    'shizuku-no-permission': 'Allow EasySpot to use Shizuku on the phone',
+    'hotspot-failed': 'The phone could not switch its hotspot',
+};
+
 /**
  * @param {Error} error - any error from an operation
  * @returns {string} a short, user-facing description
@@ -102,7 +134,12 @@ export class UserError extends Error {
 export function describeError(error) {
     if (error instanceof UserError)
         return error.message;
+    if (error instanceof LinkError)
+        return ERROR_TEXTS[error.code] ?? `Failed: ${error.message}`;
     if (error instanceof Bluez.BluezError) {
+        // How the app answers a write over LE when it did not work
+        if (/ATT error: 0x80/i.test(error.message))
+            return ERROR_TEXTS['hotspot-failed'];
         switch (error.dbusName) {
         case 'org.bluez.Error.NotReady':
             return 'Bluetooth is off';
@@ -171,10 +208,21 @@ export const HotspotController = GObject.registerClass({
     /**
      * @param {object} params - GObject properties, plus:
      * @param {Gio.DBusConnection} params.connection - bus BlueZ is on
+     * @param {string[]} [params.linkCommand] - helper for classic Bluetooth
      */
     constructor(params = {}) {
-        const {connection, ...props} = params;
+        const {connection, linkCommand = LINK_COMMAND, ...props} = params;
         super(props);
+
+        // The classic link, once open
+        this._classic = null;
+        this._linkCommand = linkCommand;
+        this._classicTimeout = CLASSIC_TIMEOUT_MS;
+        this._advertisingTimeout = ADVERTISING_TIMEOUT_MS;
+        this._adapterTimeout = ADAPTER_TIMEOUT_MS;
+        this._adapterLostAt = null;
+        // Addresses of phones whose app has the classic service
+        this._servedClassic = new Set();
 
         this._bluez = new Bluez.BluezClient(connection);
         this._queue = Promise.resolve();
@@ -184,6 +232,8 @@ export const HotspotController = GObject.registerClass({
         this._networkCharPath = null;
         this._networkNotifying = false;
         this._weConnected = false;
+        // Device path of a connection attempt we stopped waiting for
+        this._abandonedConnect = null;
         // The link stays up after the last operation to show the network
         this._keepingLink = false;
         this._lingerId = 0;
@@ -279,11 +329,57 @@ export const HotspotController = GObject.registerClass({
     }
 
     /**
-     * The EasySpot phones BlueZ knows about, best candidates first.
+     * The phones to choose from, best candidates first: the ones paired over
+     * classic Bluetooth, whether they run EasySpot or not, and those with
+     * EasySpot over LE.
      *
      * @returns {Array<object>} phones
      */
     get phones() {
+        const all = [...this._classicPhones(), ...this._lePhones];
+        return all.filter((phone, i) => all.findIndex(p => p.address === phone.address) === i);
+    }
+
+    /**
+     * Phones paired over classic Bluetooth, the one to use first. BlueZ's
+     * Connected is left out on purpose: for a phone it knows twice, over LE
+     * and classic, it can be wrong for good.
+     *
+     * @returns {Array<object>} phones
+     */
+    _classicPhones() {
+        return this._bluez.getObjects(Bluez.DEVICE_IFACE)
+            .filter(({path, props}) => props.Address && this._pairedOverClassic(path, props) &&
+                (props.Icon === 'phone' || ((props.Class ?? 0) >> 8 & 0x1f) === 2 ||
+                    (props.UUIDs ?? []).some(u => u.toLowerCase() === SERVICE_UUID)) &&
+                this._adapterPowered(props.Adapter))
+            .map(({path, props}) => ({
+                path,
+                address: props.Address.toUpperCase(),
+                name: props.Alias || props.Name || props.Address,
+                paired: true,
+                connected: this._classic?.address === props.Address.toUpperCase() &&
+                    this._classic.connected,
+                rssi: props.RSSI ?? null,
+                adapter: props.Adapter,
+            }))
+            .sort((a, b) =>
+                (b.address === this.address) - (a.address === this.address) ||
+                a.name.localeCompare(b.name));
+    }
+
+    _pairedOverClassic(path, props) {
+        const bearer = this._bluez.getProps(path, Bluez.BREDR_BEARER_IFACE);
+        if (bearer)
+            return !!(bearer.Paired || bearer.Bonded);
+        if (this._bluez.getProps(path, Bluez.LE_BEARER_IFACE))
+            return false;
+        // Without bearer interfaces: only classic devices have a Class.
+        return props.Class !== undefined && !!(props.Paired || props.Bonded);
+    }
+
+    /** The EasySpot phones BlueZ knows over LE, best candidates first. */
+    get _lePhones() {
         const withService = new Set(this._bluez.getObjects(Bluez.GATT_SERVICE_IFACE)
             .filter(({props}) => props.UUID?.toLowerCase() === SERVICE_UUID)
             .map(({props}) => props.Device));
@@ -324,7 +420,15 @@ export const HotspotController = GObject.registerClass({
         return this._enqueue(() => this._refresh());
     }
 
-    async _refresh() {
+    async _refresh(classicTimeout = this._classicTimeout) {
+        if (await this._ensureClassic(classicTimeout)) {
+            const {problem} = await this._classic.waitFor(
+                ({hotspot}) => !hotspot.startsWith('turning-'), SETTLE_TIMEOUT_MS);
+            if (problem)
+                throw new LinkError(problem, 'reported by the phone');
+            this._lastRefresh = GLib.get_monotonic_time();
+            return;
+        }
         const char = await this._ensureCharacteristic();
         const value = await this._withPairing(() => this._read(char));
         this._setStateFromValue(value);
@@ -339,6 +443,10 @@ export const HotspotController = GObject.registerClass({
      */
     readNetwork() {
         return this._enqueue(async () => {
+            if (await this._ensureClassic()) {
+                await sleep(NETWORK_SETTLE_MS);
+                return;
+            }
             await this._ensureCharacteristic();
             const path = this._networkCharPath;
             if (!path)
@@ -356,13 +464,15 @@ export const HotspotController = GObject.registerClass({
      * @returns {Promise|null}
      */
     refreshIfStale(maxAgeMs) {
-        if (this.busy || !this.available || this._notifying)
+        if (this.busy || !this.available || this._notifying || this._classic?.connected)
             return null;
         if (!this.address && this.phones.length === 0)
             return null;
         if (GLib.get_monotonic_time() - this._lastRefresh < maxAgeMs * 1000)
             return null;
-        return this.refresh();
+        this._cancelReconnect();
+        // Nobody asked for it: do not hold up what the user does next for long.
+        return this._enqueue(() => this._refresh(CLASSIC_TIMEOUT_EACH_MS));
     }
 
     /**
@@ -373,8 +483,16 @@ export const HotspotController = GObject.registerClass({
     setHotspot(enabled) {
         this._cancelReconnect();
         return this._enqueue(async () => {
+            const progress = enabled ? 'Turning on…' : 'Turning off…';
+            if (await this._ensureClassic()) {
+                this._progress(progress);
+                await this._setHotspotOverClassic(enabled);
+                this._setState(enabled ? State.ON : State.OFF);
+                this._lastRefresh = GLib.get_monotonic_time();
+                return;
+            }
             const char = await this._ensureCharacteristic();
-            this._set('status', enabled ? 'Turning on…' : 'Turning off…');
+            this._progress(progress);
             await this._withPairing(() => this._write(char, enabled));
             this._setState(enabled ? State.ON : State.OFF);
             this._lastRefresh = GLib.get_monotonic_time();
@@ -386,8 +504,8 @@ export const HotspotController = GObject.registerClass({
     /** Searches for phones running EasySpot. */
     scan(timeoutMs = 10000) {
         return this._enqueue(async () => {
-            this._checkAdapter();
-            this._set('status', 'Searching…');
+            await this._checkAdapter();
+            this._progress('Searching…');
             await this._discover(timeoutMs, () => false);
         }, {linger: false});
     }
@@ -414,6 +532,8 @@ export const HotspotController = GObject.registerClass({
     _enqueue(operation, {busy = true, linger = true, quiet = false} = {}) {
         const run = async () => {
             this._cancelLinger();
+            this._busyWithLink = true;
+            this._quiet = quiet;
             const status = this.status;
             if (busy)
                 this._set('busy', true);
@@ -428,9 +548,13 @@ export const HotspotController = GObject.registerClass({
                 if (busy)
                     this._set('busy', false);
                 const message = describeError(e);
+                // Without a link, the last state says nothing about now.
+                if (!quiet && e instanceof LinkError && !this._classic)
+                    this._setState(State.UNKNOWN);
                 this._set('status', quiet ? status : message);
                 throw new UserError(message, e);
             } finally {
+                this._busyWithLink = false;
                 if (busy)
                     this._set('busy', false);
                 if (linger)
@@ -440,6 +564,12 @@ export const HotspotController = GObject.registerClass({
         const result = this._queue.then(run, run);
         this._queue = result.catch(() => {});
         return result;
+    }
+
+    /** Shows what is happening right now, unless it is in the background. */
+    _progress(text) {
+        if (!this._quiet)
+            this._set('status', text);
     }
 
     _adapterPowered(adapterPath) {
@@ -453,11 +583,25 @@ export const HotspotController = GObject.registerClass({
 
     _syncAdapter() {
         const adapters = this._bluez.getObjects(Bluez.ADAPTER_IFACE);
+        if (this.present && adapters.length === 0)
+            this._adapterLostAt = GLib.get_monotonic_time();
         this._set('present', adapters.length > 0);
+        const wasAvailable = this.available;
         this._set('available', adapters.some(a => a.props.Powered));
+        // Bluetooth is back: do not wait for the next of the growing delays.
+        if (this.available && !wasAvailable && this._reconnectId)
+            this._scheduleReconnect(0);
     }
 
-    _checkAdapter() {
+    async _checkAdapter() {
+        // Bluetooth turned off keeps its adapter. One that just disappeared is
+        // most likely restarting, as many do after suspend.
+        if (!this.available && this._adapterLostAt !== null &&
+            GLib.get_monotonic_time() - this._adapterLostAt < this._adapterTimeout * 1000) {
+            await this._bluez.waitFor(() => this._bluez.getObjects(Bluez.ADAPTER_IFACE)
+                .some(a => a.props.Powered), this._adapterTimeout).catch(() => {});
+            this._syncAdapter();
+        }
         if (!this._bluez.running)
             throw new UserError('Bluetooth unavailable');
         if (!this.present)
@@ -575,8 +719,12 @@ export const HotspotController = GObject.registerClass({
     _scheduleReconnect(attempt) {
         this._cancelReconnect();
         const delay = this._reconnectDelays[attempt];
-        if (delay === undefined || this.state !== State.ON)
+        if (this.state !== State.ON)
             return;
+        if (delay === undefined) {
+            this._setState(State.UNKNOWN);
+            return;
+        }
         this._reconnectId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
             this._reconnectId = 0;
             this._enqueue(() => this._refresh(), {busy: false, quiet: true})
@@ -684,7 +832,7 @@ export const HotspotController = GObject.registerClass({
         // A phone BlueZ can connect to right away: already connected, bonded
         // (BlueZ resolves its private addresses), or advertising right now.
         const pick = () => {
-            const phones = this.phones.filter(p =>
+            const phones = this._lePhones.filter(p =>
                 p.connected || p.paired || p.rssi !== null);
             if (!this.address)
                 return phones[0] ?? null;
@@ -700,7 +848,7 @@ export const HotspotController = GObject.registerClass({
 
         let phone = pick();
         if (!phone) {
-            this._set('status', 'Searching for phone…');
+            this._progress('Searching for phone…');
             await this._discover(this._discoveryTimeout, pick);
             phone = pick();
         }
@@ -752,14 +900,167 @@ export const HotspotController = GObject.registerClass({
         }
     }
 
+    /**
+     * Opens the classic link, unless it is open.
+     *
+     * @param {number} maxTimeout - how long to try to reach a phone
+     * @returns {Promise<boolean>} false to use LE instead
+     */
+    async _ensureClassic(maxTimeout = this._classicTimeout) {
+        await this._checkAdapter();
+        if (this._classic?.connected)
+            return true;
+        // In use over LE already
+        if (this._charPath && this._link(this._devicePath).connected)
+            return false;
+
+        let phones = this._classicPhones();
+        const chosen = phones.filter(p => p.address === this.address);
+        if (chosen.length > 0)
+            phones = chosen;
+        // The chosen phone is there, but only over LE.
+        else if (this._lePhones.some(p => p.address === this.address && p.paired))
+            return false;
+        if (phones.length === 0)
+            return false;
+
+        this._progress('Connecting…');
+        const timeout = phones.length === 1
+            ? maxTimeout : Math.min(maxTimeout, CLASSIC_TIMEOUT_EACH_MS);
+        const errors = [];
+        for (const phone of phones) {
+            this._set('phone', phone.name);
+            try {
+                // eslint-disable-next-line no-await-in-loop
+                await this._openClassic(phone, timeout);
+                return true;
+            } catch (e) {
+                errors.push(e);
+            }
+        }
+
+        if (errors.some(e => e.code === 'helper')) {
+            console.warn(`EasySpot: no classic Bluetooth: ${errors[0].message}`);
+            return false;
+        }
+        // Another phone, paired over LE only?
+        if (!this.address && this._lePhones.some(p =>
+            p.paired && !phones.some(({address}) => address === p.address)))
+            return false;
+        const missing = errors.find(e => e.code === 'no-service');
+        // A phone with an older app, without the classic service?
+        if (missing && !phones.some(p => this._servedClassic.has(p.address)) &&
+            await this._seesAdvertising())
+            return false;
+        throw missing ?? errors[0];
+    }
+
+    async _openClassic(phone, timeout) {
+        const link = new ClassicLink({
+            address: phone.address,
+            adapter: this._bluez.getProps(phone.adapter, Bluez.ADAPTER_IFACE)?.Address ?? '',
+            command: this._linkCommand,
+            onState: message => this._onClassicState(link, message),
+            onClosed: error => this._onClassicClosed(link, error),
+        });
+        this._classic = link;
+        try {
+            await link.open(timeout);
+        } catch (e) {
+            if (this._classic === link)
+                this._classic = null;
+            throw e;
+        }
+        this._servedClassic.add(phone.address);
+        this.address = phone.address;
+    }
+
+    async _setHotspotOverClassic(enabled) {
+        let result;
+        try {
+            result = await this._classic.setHotspot(enabled);
+        } catch (e) {
+            if (e.code !== 'lost')
+                throw e;
+            // The link may have been dead for a while without anyone noticing.
+            if (!await this._ensureClassic())
+                throw e;
+            result = await this._classic.setHotspot(enabled);
+        }
+        if (!result.ok)
+            throw new LinkError(result.error, 'reported by the phone');
+    }
+
+    _onClassicState(link, {hotspot, network}) {
+        if (this._classic !== link)
+            return;
+        const before = this.state;
+        if (Object.values(State).includes(hotspot))
+            this._setState(hotspot);
+        this._setNetwork(network
+            ? {...network, level: Math.max(0, Math.min(network.level, 4))} : null);
+        // Turned on or off on the phone: keep the link, or close it later.
+        if (!this._busyWithLink && this.state !== before)
+            this._scheduleLinger();
+    }
+
+    _onClassicClosed(link, error) {
+        if (this._classic !== link)
+            return;
+        console.debug(`EasySpot: link closed: ${error.code}: ${error.message}`);
+        this._classic = null;
+        this._forgetLink(false);
+    }
+
+    /** Whether a phone advertises EasySpot over LE right now. */
+    async _seesAdvertising() {
+        const seen = () => this._lePhones.some(p => p.rssi !== null);
+        await this._discover(this._advertisingTimeout, seen);
+        return seen();
+    }
+
     _findCharacteristic(devicePath, uuid = CHARACTERISTIC_UUID) {
         return this._bluez.getObjects(Bluez.GATT_CHARACTERISTIC_IFACE)
             .find(({path, props}) => path.startsWith(`${devicePath}/`) &&
                 props.UUID?.toLowerCase() === uuid)?.path ?? null;
     }
 
+    /**
+     * Connects to a phone, or waits for the attempt BlueZ is already making:
+     * it allows one at a time, for all clients. That one belongs to another
+     * client (the extension or the CLI), or to us if we gave up waiting for it.
+     *
+     * @param {string} path - device object path
+     * @param {string} iface - interface to connect with
+     * @returns {Promise<boolean>} whether the link is ours to disconnect
+     */
+    async _connectLink(path, iface) {
+        const abandoned = this._abandonedConnect === path;
+        this._abandonedConnect = null;
+        try {
+            await this._bluez.call(path, iface, 'Connect', null,
+                {timeout: CONNECT_TIMEOUT_MS});
+            return true;
+        } catch (e) {
+            if (e.dbusName === 'org.bluez.Error.AlreadyConnected')
+                return abandoned;
+            if (e.dbusName === 'Timeout')
+                this._abandonedConnect = path;
+            if (e.dbusName !== 'org.bluez.Error.InProgress')
+                throw e;
+        }
+        try {
+            await this._bluez.waitFor(() => this._link(path).connected, CONNECT_TIMEOUT_MS);
+        } catch (e) {
+            if (abandoned)
+                this._abandonedConnect = path;
+            throw e;
+        }
+        return abandoned;
+    }
+
     async _ensureCharacteristic() {
-        this._checkAdapter();
+        await this._checkAdapter();
 
         if (this._charPath && this._bluez.getProps(this._charPath, Bluez.GATT_CHARACTERISTIC_IFACE) &&
             this._link(this._devicePath).connected)
@@ -771,7 +1072,7 @@ export const HotspotController = GObject.registerClass({
 
         const link = this._link(phone.path);
         if (!link.connected) {
-            this._set('status', 'Connecting…');
+            this._progress('Connecting…');
             // Bearer.LE1 (BlueZ >= 5.84, experimental) connects only the LE
             // link; Device1.Connect could pick BR/EDR on a dual-mode phone.
             const iface = link.le ? Bluez.LE_BEARER_IFACE : Bluez.DEVICE_IFACE;
@@ -783,15 +1084,14 @@ export const HotspotController = GObject.registerClass({
                 // MediaTek MT7922 with Linux 6.18: no connection in 35 s);
                 // during a discovery the kernel resolves it and connects in
                 // seconds.
-                await this._whileDiscovering(() => this._bluez.call(phone.path, iface,
-                    'Connect', null, {timeout: CONNECT_TIMEOUT_MS}));
+                this._weConnected = await this._whileDiscovering(
+                    () => this._connectLink(phone.path, iface));
             } catch (e) {
-                if (e.dbusName !== 'org.bluez.Error.AlreadyConnected') {
-                    // Also cancels a connection attempt still in progress.
-                    await this._bluez.call(phone.path, iface, 'Disconnect').catch(() => {});
-                    this._weConnected = false;
-                    throw new UserError('Phone not reachable', e);
-                }
+                // Also cancels a connection attempt still in progress, with
+                // Device1; Bearer.LE1 leaves it pending.
+                await this._bluez.call(phone.path, iface, 'Disconnect').catch(() => {});
+                this._weConnected = false;
+                throw new UserError('Phone not reachable', e);
             }
         }
 
@@ -819,7 +1119,7 @@ export const HotspotController = GObject.registerClass({
         if (unpaired) {
             hintId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this._pairingHintDelay, () => {
                 hintId = 0;
-                this._set('status', PAIRING_HINT);
+                this._progress(PAIRING_HINT);
                 return GLib.SOURCE_REMOVE;
             });
         }
@@ -842,7 +1142,7 @@ export const HotspotController = GObject.registerClass({
                     'or turn off MITM protection in EasySpot', e);
             }
 
-            this._set('status', PAIRING_HINT);
+            this._progress(PAIRING_HINT);
             try {
                 await this._bluez.call(path, Bluez.DEVICE_IFACE, 'Pair', null,
                     {timeout: PAIR_TIMEOUT_MS});
@@ -898,10 +1198,11 @@ export const HotspotController = GObject.registerClass({
     _scheduleLinger() {
         this._cancelLinger();
         this._keepingLink = false;
-        if (!this._weConnected && !this._notifying)
+        if (!this._weConnected && !this._notifying && !this._classic)
             return;
         // Keep the link while it shows the phone's network.
-        this._keepingLink = this._networkNotifying && this.state === State.ON;
+        this._keepingLink = (this._networkNotifying || !!this._classic) &&
+            this.state === State.ON;
         if (this._keepingLink)
             return;
         this._lingerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
@@ -920,6 +1221,11 @@ export const HotspotController = GObject.registerClass({
 
     async _release() {
         this._keepingLink = false;
+        if (this._classic) {
+            this._classic.close();
+            this._classic = null;
+            this._setNetwork(null);
+        }
         const devicePath = this._devicePath;
         // Decided before the first await: destroy() does not wait for this
         // and forgets BlueZ's objects right away.

@@ -4,12 +4,13 @@
   glib,
   gjs,
   dbus,
+  python3,
   makeWrapper,
 }:
 
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "gnome-shell-extension-easyspot";
-  version = "0.2.0";
+  version = "0.3.0";
 
   src = lib.fileset.toSource {
     root = ../.;
@@ -18,6 +19,8 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       ../cli
       ../tests/mock-bluez.js
       ../tests/client.test.js
+      ../tests/fake_link.py
+      ../tests/test_link.py
     ];
   };
 
@@ -26,21 +29,30 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     makeWrapper
   ];
 
+  # The helper for classic Bluetooth: GNOME Shell has no python3 in its PATH.
+  postPatch = ''
+    substituteInPlace src/lib/classic.js \
+      --replace-fail "['python3'," "['${lib.getExe python3}',"
+  '';
+
   buildPhase = ''
     runHook preBuild
     glib-compile-schemas --strict src/schemas
     runHook postBuild
   '';
 
-  # Drives the BlueZ client and the CLI against a fake BlueZ on a private bus.
+  # Drives the library and the CLI against a fake BlueZ on a private bus and a
+  # simulated phone.
   doCheck = true;
   nativeCheckInputs = [
     gjs
     dbus
+    python3
   ];
   checkPhase = ''
     runHook preCheck
     export HOME=$(mktemp -d) GSETTINGS_BACKEND=memory
+    python3 tests/test_link.py
     dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \
       gjs -m tests/client.test.js
     runHook postCheck
