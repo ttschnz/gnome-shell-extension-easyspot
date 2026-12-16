@@ -583,19 +583,19 @@ export const HotspotController = GObject.registerClass({
 
     _syncAdapter() {
         const adapters = this._bluez.getObjects(Bluez.ADAPTER_IFACE);
-        if (this.present && adapters.length === 0)
-            this._adapterLostAt = GLib.get_monotonic_time();
         this._set('present', adapters.length > 0);
         const wasAvailable = this.available;
         this._set('available', adapters.some(a => a.props.Powered));
+        if (wasAvailable && !this.available)
+            this._adapterLostAt = GLib.get_monotonic_time();
         // Bluetooth is back: do not wait for the next of the growing delays.
         if (this.available && !wasAvailable && this._reconnectId)
             this._scheduleReconnect(0);
     }
 
     async _checkAdapter() {
-        // Bluetooth turned off keeps its adapter. One that just disappeared is
-        // most likely restarting, as many do after suspend.
+        // Off since a moment ago: it may be restarting, as many adapters do
+        // after suspend.
         if (!this.available && this._adapterLostAt !== null &&
             GLib.get_monotonic_time() - this._adapterLostAt < this._adapterTimeout * 1000) {
             await this._bluez.waitFor(() => this._bluez.getObjects(Bluez.ADAPTER_IFACE)
@@ -999,9 +999,13 @@ export const HotspotController = GObject.registerClass({
             this._setState(hotspot);
         this._setNetwork(network
             ? {...network, level: Math.max(0, Math.min(network.level, 4))} : null);
+        if (this._busyWithLink || this.state === before)
+            return;
+        // An error shown before is over, such as Shizuku not running.
+        if (this.state !== State.UNKNOWN)
+            this._set('status', '');
         // Turned on or off on the phone: keep the link, or close it later.
-        if (!this._busyWithLink && this.state !== before)
-            this._scheduleLinger();
+        this._scheduleLinger();
     }
 
     _onClassicClosed(link, error) {

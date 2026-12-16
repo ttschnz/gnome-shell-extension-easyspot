@@ -680,6 +680,7 @@ const tests = {
             await assertRejects(c.setHotspot(true), 'Shizuku is not running on the phone');
             assertEqual(c.state, State.UNKNOWN, 'state');
             phone.set({problem: null});
+            await waitUntil(() => c.state === State.OFF && c.status === '', 'problem solved');
             phone.behavior = 'fail';
             await assertRejects(c.setHotspot(true), 'The phone could not switch its hotspot');
             assertEqual(c.state, State.OFF, 'state after a failure');
@@ -771,7 +772,6 @@ const tests = {
         await withClassicPhone(async (phone, controller) => {
             const c = controller();
             await c.start();
-            c._adapterLostAt = GLib.get_monotonic_time();
             await mockCall('SetOption', new GLib.Variant('(sb)', ['powered', false]));
             await waitUntil(() => !c.available, 'adapter off');
             const done = c.refresh();
