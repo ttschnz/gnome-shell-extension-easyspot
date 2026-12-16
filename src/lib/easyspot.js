@@ -118,7 +118,7 @@ const ERROR_TEXTS = {
     'adapter': 'Bluetooth is off',
     'unreachable': 'Phone not reachable',
     'no-service': 'EasySpot is not running on the phone',
-    'not-paired': 'Phone refused access: remove it in Bluetooth settings and pair it again',
+    'not-paired': 'Not paired any more: remove the phone in Bluetooth settings and pair it again',
     'busy': 'Another program is using the phone',
     'lost': 'Lost the connection to the phone',
     'timeout': 'Phone not responding',
@@ -855,7 +855,7 @@ export const HotspotController = GObject.registerClass({
         if (!phone) {
             throw new UserError(this.address
                 ? 'Phone not found. Is EasySpot running on it?'
-                : 'No phone with EasySpot found');
+                : 'No phone with EasySpot found: pair it in Bluetooth settings');
         }
         return phone;
     }
@@ -962,6 +962,7 @@ export const HotspotController = GObject.registerClass({
             command: this._linkCommand,
             onState: message => this._onClassicState(link, message),
             onClosed: error => this._onClassicClosed(link, error),
+            onPairing: () => this._progress(PAIRING_HINT),
         });
         this._classic = link;
         try {
@@ -1095,7 +1096,9 @@ export const HotspotController = GObject.registerClass({
                 // Device1; Bearer.LE1 leaves it pending.
                 await this._bluez.call(phone.path, iface, 'Disconnect').catch(() => {});
                 this._weConnected = false;
-                throw new UserError('Phone not reachable', e);
+                throw new UserError(link.paired
+                    ? 'Phone not reachable'
+                    : 'Phone not reachable: pair it in Bluetooth settings first', e);
             }
         }
 

@@ -6,12 +6,14 @@
 #
 #   fake_link.py DIRECTORY [link.py's arguments]
 #
-# DIRECTORY/mode says how the phone answers: "ok", or one of link.py's errors.
+# DIRECTORY/mode says how the phone answers: "ok", "pairing" (its user has to
+# accept the pairing again, which takes a moment), or one of link.py's errors.
 # Every try is logged to DIRECTORY/tries.
 
 import os
 import socket
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src', 'lib'))
 
@@ -26,7 +28,10 @@ def connect_once(address, adapter, _timeout):
         mode = file.read().strip()
     with open(os.path.join(directory, 'tries'), 'a', encoding='utf-8') as file:
         file.write(f'{address} {adapter} {mode}\n')
-    if mode != 'ok':
+    if mode == 'pairing':
+        print('{"type": "pairing"}', flush=True)
+        time.sleep(0.5)
+    elif mode != 'ok':
         raise link.LinkError(mode, 'simulated')
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.connect(os.path.join(directory, 'phone'))

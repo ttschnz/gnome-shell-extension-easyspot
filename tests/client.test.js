@@ -586,7 +586,8 @@ const tests = {
         await withMock({REACHABLE: '0'}, async controller => {
             const c = controller();
             await c.start();
-            await assertRejects(c.setHotspot(true), 'No phone with EasySpot found');
+            await assertRejects(c.setHotspot(true),
+                'No phone with EasySpot found: pair it in Bluetooth settings');
         });
     },
 
@@ -700,7 +701,7 @@ const tests = {
             for (const [mode, message] of [
                 ['unreachable', 'Phone not reachable'],
                 ['not-paired',
-                    'Phone refused access: remove it in Bluetooth settings and pair it again'],
+                    'Not paired any more: remove the phone in Bluetooth settings and pair it again'],
                 ['no-service', 'EasySpot is not running on the phone'],
                 ['busy', 'Another program is using the phone'],
             ]) {
@@ -712,6 +713,20 @@ const tests = {
             phone.setMode('ok');
             await c.refresh();
             assertEqual(c.state, State.ON, 'works again');
+        });
+    },
+
+    async 'classic: waits for the user to pair again'() {
+        await withClassicPhone(async (phone, controller) => {
+            const c = controller();
+            await c.start();
+            const statuses = [];
+            c.connect('notify::status', () => statuses.push(c.status));
+            phone.setMode('pairing');
+            await c.refresh();
+            assertEqual(c.state, State.OFF, 'state');
+            assert(statuses.includes('Accept the pairing request on your phone'),
+                `pairing prompt shown (${statuses})`);
         });
     },
 

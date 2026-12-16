@@ -9,13 +9,16 @@
 #
 # It asks the phone for the channel every time (SDP) and leaves the link to the
 # kernel, so it depends on nothing BlueZ remembers about the phone except the
-# pairing. It ends when stdin closes or the link drops. If it cannot connect or
+# pairing. If the phone forgot that, connecting makes it ask to pair again: the
+# line {"type": "pairing"} then says that it waits for the user.
+#
+# It ends when stdin closes or the link drops. If it cannot connect or
 # loses the link, the last line on stderr is {"error": CODE, "detail": TEXT}:
 #
 #   adapter      no Bluetooth adapter, or it is off
 #   unreachable  the phone does not answer: out of range, or its Bluetooth off
 #   no-service   the phone answers, but EasySpot is not listening on it
-#   not-paired   the phone refuses: no (valid) pairing
+#   not-paired   the phone forgot the pairing, and was not paired again
 #   busy         another program on this computer uses the link
 #   lost         the link dropped after it was up
 #   failed       anything else
@@ -46,6 +49,10 @@ BT_SECURITY_MEDIUM = 2  # encrypted, with the key from pairing
 
 # One page (the radio calling the phone) gives up after about 5 s.
 ATTEMPT_TIMEOUT = 12
+# With a valid pairing, the service connects in less than a second once the phone
+# answered: later than this, the phone asks its user to pair again.
+PAIRING_HINT_DELAY = 4
+PAIRING_TIMEOUT = 60
 # Pause before the next try. Many errors are a link being torn down or set up
 # by someone else at the same time, and are gone a moment later.
 RETRY_DELAYS = (0.3, 0.7, 1.5, 2.5)
@@ -73,7 +80,8 @@ def classify(error, what):
     if number in (errno.EHOSTDOWN, errno.ETIMEDOUT):
         return LinkError('unreachable', detail)
     if number in (errno.EACCES, errno.EBADE, errno.EPERM, errno.EKEYREJECTED):
-        return LinkError('not-paired', detail)
+        # Not again: the phone would ask its user each time.
+        return LinkError('not-paired', detail, retry=False)
     if number == errno.ECONNREFUSED:
         return LinkError('no-service', detail)
     if number == errno.EBUSY:
@@ -174,6 +182,24 @@ def open_socket(kind, protocol, adapter, port, timeout):
     return sock
 
 
+def connect_service(sock, address, channel):
+    """Connects to a phone that just answered, waiting for a new pairing."""
+    sock.setblocking(False)
+    number = sock.connect_ex((address, channel))
+    if number == errno.EINPROGRESS:
+        if not select.select([], [sock], [], PAIRING_HINT_DELAY)[1]:
+            print(json.dumps({'type': 'pairing'}), flush=True)
+            if not select.select([], [sock], [], PAIRING_TIMEOUT)[1]:
+                raise LinkError('not-paired', 'nobody accepted the pairing', retry=False)
+            number = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if number:
+                raise LinkError('not-paired', f'pairing: {os.strerror(number)}', retry=False)
+        else:
+            number = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+    if number:
+        raise OSError(number, os.strerror(number))
+
+
 def connect_once(address, adapter, timeout):
     """One try: finds the channel, then connects to it."""
     step = 'SDP'
@@ -188,7 +214,7 @@ def connect_once(address, adapter, timeout):
             sock = open_socket(socket.SOCK_STREAM, socket.BTPROTO_RFCOMM, adapter, 0, timeout)
             try:
                 sock.setsockopt(SOL_BLUETOOTH, BT_SECURITY, struct.pack('BB', BT_SECURITY_MEDIUM, 0))
-                sock.connect((address, channel))
+                connect_service(sock, address, channel)
             except BaseException:
                 sock.close()
                 raise

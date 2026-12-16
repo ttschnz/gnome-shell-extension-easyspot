@@ -20,6 +20,8 @@ export const LINK_COMMAND = ['python3', '-B', GLib.build_filenamev([HERE, 'link.
 const REQUEST_TIMEOUT_MS = 75000;
 // Beyond its own timeout, the helper hangs.
 const HELPER_GRACE_MS = 8000;
+// How long the helper waits for the user to pair the phone again, and more
+const PAIRING_TIMEOUT_MS = 70000;
 
 /**
  * Why the link failed. The code is one of link.py's, or "helper" when the
@@ -41,13 +43,16 @@ export class ClassicLink {
      * @param {string[]} [params.command] - the helper
      * @param {Function} params.onState - called with every state message
      * @param {Function} params.onClosed - called once when an open link ends
+     * @param {Function} [params.onPairing] - called when the phone asks its
+     *   user to pair again
      */
-    constructor({address, adapter, command = LINK_COMMAND, onState, onClosed}) {
+    constructor({address, adapter, command = LINK_COMMAND, onState, onClosed, onPairing}) {
         this.address = address;
         this._adapter = adapter;
         this._command = command;
         this._onState = onState;
         this._onClosed = onClosed;
+        this._onPairing = onPairing;
         /** The last state message; null before the first. */
         this.state = null;
         this._process = null;
@@ -58,7 +63,6 @@ export class ClassicLink {
         this._requests = new Map();
         this._nextId = 1;
         this._waiters = new Set();
-        this._timers = new Set();
     }
 
     /** Whether the link is up. */
@@ -158,16 +162,24 @@ export class ClassicLink {
                 return;
             }
             const entry = {};
-            const timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeoutMs, () => {
-                this._timers.delete(timer);
-                set.delete(entry);
-                reject(new LinkError('timeout', 'the phone does not answer'));
-                return GLib.SOURCE_REMOVE;
-            });
-            this._timers.add(timer);
-            const settle = callback => value => {
-                if (this._timers.delete(timer))
+            let timer = 0;
+            const stopTimer = () => {
+                if (timer)
                     GLib.source_remove(timer);
+                timer = 0;
+            };
+            entry.setTimeout = ms => {
+                stopTimer();
+                timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+                    timer = 0;
+                    set.delete(entry);
+                    reject(new LinkError('timeout', 'the phone does not answer'));
+                    return GLib.SOURCE_REMOVE;
+                });
+            };
+            entry.setTimeout(timeoutMs);
+            const settle = callback => value => {
+                stopTimer();
                 set.delete(entry);
                 callback(value);
             };
@@ -222,6 +234,10 @@ export class ClassicLink {
                 waiter.check();
         } else if (message?.type === 'result') {
             this._requests.get(message.id)?.resolve(message);
+        } else if (message?.type === 'pairing' && !this._closing) {
+            for (const waiter of this._waiters)
+                waiter.setTimeout(PAIRING_TIMEOUT_MS);
+            this._onPairing?.();
         }
     }
 
